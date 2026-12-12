@@ -4,12 +4,14 @@ One userscript for **ah.nl, jumbo.com (jumbo.nl redirects there), dirk.nl, plus.
 
 File: `supermarket-watchlist.user.js` (version 0.6.0)
 
-## Install (Chrome + Tampermonkey)
+## Install (Firefox + Tampermonkey)
 
-1. Chrome needs to allow userscripts. Open `chrome://extensions`, turn on **Developer mode** (top right). On recent Chrome versions also open Tampermonkey's **Details** and switch on **Allow user scripts**.
+1. Install [Tampermonkey for Firefox](https://addons.mozilla.org/firefox/addon/tampermonkey/).
 2. Open **[the install link](https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js)**. Tampermonkey shows an install page; click **Install** (or **Update** if you already have it).
-3. Open ah.nl, jumbo.com, dirk.nl, plus.nl or hema.nl. The first time the script fetches product pages from another shop, Tampermonkey asks whether it may connect to that domain. Choose **Always allow domain**.
-4. Allow Chrome notifications for Tampermonkey if Chrome or your OS asks.
+3. In the Tampermonkey menu, use **GitHub koppelen** to load your watchlist, and **ntfy instellen** for push messages.
+4. When the script first reads a shop's page, Tampermonkey asks whether it may connect to that domain. Choose **Always allow domain**.
+
+It also works in Chrome or Edge with Tampermonkey (there, switch on **Allow user scripts** in Tampermonkey's extension details).
 
 ### Updates
 
@@ -44,9 +46,9 @@ The token is stored only in Tampermonkey on this computer, and it can do nothing
 ## How deals and alerts work in this version
 
 - **Passive updates:** any watched product you come across while browsing gets its price updated.
-- **AH in your browser:** AH blocks automated checkers, so the daily PC check skips AH. Instead, at most every 12 hours, the first time you open any website in the browser, the script quietly re-reads your AH products in the background. New AH deals give a browser notification and, if you set your topic via **ntfy instellen** in the Tampermonkey menu, a push on your phone. All other shops are checked every morning by the daily checker on your PC. On days you don't use Edge, that PC task starts Edge minimized for two minutes to run this check, then closes it again. On sites other than the five shops the script shows nothing; it only runs this check.
+- **Checking in your browser:** at most every 12 hours, the first time you open any website, the script quietly re-reads all products on your watchlist in the background (AH, Jumbo, Dirk and HEMA; PLUS only while you're on plus.nl). It sends normal requests from your own browser, which is why AH doesn't block it. New deals give a browser notification and, with your topic set via **ntfy instellen**, a push on your phone. On sites other than the five shops the script shows nothing. Menu **Test: alles nu checken + samenvatting naar telefoon** checks everything right away and sends a summary push, deal or not.
 - **Deal** = the price is at or below your target price, **or** there is a promotion that meets your choice in the dropdown. The script works out each promotion's real discount: 1+1 gratis = 50%, 2+1 gratis = 33%, 3e gratis = 33%, 2e halve prijs = 25%, "30% korting" = 30%, "2 voor €3,99" is compared with the normal price, and an old/new price gives its percentage. So "1+1 gratis of beter" also catches 2+2 gratis or 60% korting, but not 2+1. Promotions that don't match your choice are shown with a grey label.
-- When a deal is new (a new promo or a new price), you get **one Chrome notification**. You are not alerted again for the same deal.
+- When a deal is new (a new promo or a new price), you get **one browser notification**. You are not alerted again for the same deal.
 - **PLUS caveat:** plus.nl builds its pages in the browser, so the server can't hand back the price. PLUS products are checked in a hidden frame, which only works while you are on plus.nl. They are skipped when the check runs from another shop's site.
 - Promotion *groups* on the PLUS and AH offer pages (for example "1+1 gratis on all Crosta Mollica") aren't single products, so they get no ☆. Open a product inside the group and add that.
 

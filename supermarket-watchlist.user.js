@@ -1,10 +1,10 @@
 // ==UserScript==
 // @name         Supermarket Deal Watchlist (AH, Jumbo, Dirk, PLUS, HEMA)
 // @namespace    deals.watchlist
-// @version      0.8.2
+// @version      0.9.0
 // @updateURL    https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @downloadURL  https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
-// @description  Add products from ah.nl, jumbo.com, dirk.nl, plus.nl and hema.nl to one watchlist. Tracks price, promos and price history, checks for deals and can export the list.
+// @description  Add products from ah.nl, jumbo.com, dirk.nl, plus.nl and hema.nl to one watchlist. Checks your watchlist in the background while you browse and pushes deals to your phone (ntfy).
 // @match        https://www.ah.nl/*
 // @match        https://www.jumbo.com/*
 // @match        https://www.dirk.nl/*
@@ -57,7 +57,8 @@
   const DEFAULT_SETTINGS = { autoCheck: true, autoCheckHours: 12, notify: true, lastAutoCheck: null, ntfyTopic: '' };
   // Shops that block automated checkers: these are checked here, in your own browser, and their deals pushed to ntfy.
   // All other shops are checked by the daily checker on your PC, which does its own ntfy pushes.
-  const BROWSER_STORES = new Set(['ah']);
+  // Shops the script checks itself, in the background, from any site (PLUS only while you're on plus.nl).
+  const BROWSER_STORES = new Set(['ah', 'jumbo', 'dirk', 'hema', 'plus']);
 
   // ---------- small helpers ----------
   const $ = (s, r = document) => r.querySelector(s);
@@ -426,11 +427,11 @@
   const HOST_TO_STORE = { 'www.ah.nl': 'ah', 'www.jumbo.com': 'jumbo', 'www.dirk.nl': 'dirk', 'www.plus.nl': 'plus', 'www.hema.nl': 'hema' };
   const STORE = HOST_TO_STORE[location.hostname];
   const SITE = ADAPTERS[STORE];
-  // On every other site the script only runs the silent background check for AH
+  // On every other site the script only runs the silent background check
   // (normal requests from your own browser), at most every autoCheckHours. No UI there.
   const BACKGROUND = !SITE;
   if (BACKGROUND && window.top !== window.self) return;
-  // The PC task opens a page with #dw-check to run the AH check now, even if the last one was < 12 h ago.
+  // A page opened with #dw-check runs the check now, even if the last one was < 12 h ago.
   // #dw-test does the same and also sends a summary to ntfy, even without deals.
   const TEST_RUN = location.hash === '#dw-test';
   const FORCE_CHECK = location.hash === '#dw-check' || TEST_RUN;
@@ -704,7 +705,7 @@
         <button data-act="close">✕</button>
       </header>
       <div class="dw-body">${rows || '<p>Nog niets. Klik op ☆ bij een product om het te volgen.</p>'}</div>
-      <footer>Automatisch checken (AH, in je browser): ${settings.autoCheck ? `aan, elke ${settings.autoCheckHours} uur` : 'uit'} · laatste check ${settings.lastAutoCheck ? new Date(settings.lastAutoCheck).toLocaleString('nl-NL') : 'nog niet'}<br>${ghStatus()} · script v${esc(typeof GM_info !== 'undefined' ? GM_info.script.version : '?')}</footer>`;
+      <footer>Automatisch checken (in je browser): ${settings.autoCheck ? `aan, elke ${settings.autoCheckHours} uur` : 'uit'} · laatste check ${settings.lastAutoCheck ? new Date(settings.lastAutoCheck).toLocaleString('nl-NL') : 'nog niet'}<br>${ghStatus()} · script v${esc(typeof GM_info !== 'undefined' ? GM_info.script.version : '?')}</footer>`;
   }
 
   function onPanelClick(e) {
@@ -987,7 +988,6 @@
     const list = loadList();
     const fresh = [];
     for (const it of Object.values(list.items)) {
-      if (!BROWSER_STORES.has(it.store)) continue; // the daily checker alerts for these
       if (!isDeal(it)) { it.lastAlertKey = null; continue; }
       const k = `${it.promo?.label || ''}|${it.price}`;
       if (it.lastAlertKey !== k) { fresh.push(it); it.lastAlertKey = k; }
@@ -1004,7 +1004,7 @@
     if (settings.ntfyTopic) {
       GM_xmlhttpRequest({
         method: 'POST',
-        url: `https://ntfy.sh/${encodeURIComponent(settings.ntfyTopic)}?title=${encodeURIComponent(fresh.length === 1 ? `Deal: ${fresh[0].name}` : `${fresh.length} nieuwe AH-deals`)}`,
+        url: `https://ntfy.sh/${encodeURIComponent(settings.ntfyTopic)}?title=${encodeURIComponent(fresh.length === 1 ? `Deal: ${fresh[0].name}` : `${fresh.length} nieuwe deals`)}`,
         headers: { Tags: 'shopping_cart', ...(fresh.length === 1 ? { Click: fresh[0].url } : {}) },
         data: fresh.map(line).join('\n'),
         onerror: () => toast('ntfy-melding versturen mislukt', true),
@@ -1012,32 +1012,37 @@
     }
   }
 
-  // Test run from the PC task: report every AH product to ntfy, deal or not.
+  // Test run: report every product to ntfy, deal or not.
   function sendTestSummary() {
     const topic = loadSettings().ntfyTopic;
     const ah = Object.values(loadList().items).filter((it) => BROWSER_STORES.has(it.store));
+    const sn = (it) => ADAPTERS[it.store]?.short || it.store;
     const fresh = (it) => it.lastCheckedAt && Date.now() - new Date(it.lastCheckedAt).getTime() < 10 * 60 * 1000;
     const okCount = ah.filter((it) => fresh(it) && !it.lastError).length;
-    const lines = ah.map((it) => !fresh(it) ? `✗ AH: ${it.name}: niet gecheckt`
-      : it.lastError ? `✗ AH: ${it.name}: ${String(it.lastError).slice(0, 80)}`
-      : `✓ AH: ${it.name} ${euro(it.price)}${it.promo ? ` (${it.promo.label})` : ''}${isDeal(it) ? ' → deal' : ''}`);
-    if (!topic) { console.warn('[deal-watchlist] test: geen ntfy-topic ingesteld', lines); return; }
+    const lines = ah.map((it) => !fresh(it) ? `✗ ${sn(it)}: ${it.name}: niet gecheckt${it.store === 'plus' && STORE !== 'plus' ? ' (PLUS alleen op plus.nl)' : ''}`
+      : it.lastError ? `✗ ${sn(it)}: ${it.name}: ${String(it.lastError).slice(0, 80)}`
+      : `✓ ${sn(it)}: ${it.name} ${euro(it.price)}${it.promo ? ` (${it.promo.label})` : ''}${isDeal(it) ? ' → deal' : ''}`);
+    if (!topic) { alert('Geen ntfy-topic ingesteld (menu: ntfy instellen).\n\n' + lines.join('\n')); return; }
     GM_xmlhttpRequest({
       method: 'POST',
-      url: `https://ntfy.sh/${encodeURIComponent(topic)}?title=${encodeURIComponent(`Test AH-check in Edge: ${okCount} ok, ${ah.length - okCount} mislukt`)}`,
+      url: `https://ntfy.sh/${encodeURIComponent(topic)}?title=${encodeURIComponent(`Test deal-check: ${okCount} ok, ${ah.length - okCount} niet gelukt`)}`,
       headers: { Tags: 'test_tube', Priority: '2' },
-      data: lines.join('\n') || 'geen AH-producten op je watchlist',
+      data: lines.join('\n') || 'geen producten op je watchlist',
     });
   }
 
   // ---------- menu, sync, start ----------
   // Opens the latest version from GitHub (the query skips GitHub's 5-minute cache); Tampermonkey shows its update page.
   const SCRIPT_URL = 'https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js';
+  GM_registerMenuCommand('Test: alles nu checken + samenvatting naar telefoon', () => {
+    if (!BACKGROUND) toast('Test gestart, je krijgt zo een melding op je telefoon');
+    checkAll(true, true).then(sendTestSummary);
+  });
   GM_registerMenuCommand(`Script bijwerken (nu v${typeof GM_info !== 'undefined' ? GM_info.script.version : '?'})`, () => {
     window.open(`${SCRIPT_URL}?t=${Date.now()}`, '_blank');
   });
   if (BACKGROUND) {
-    // Any other site: only the AH background check, nothing else.
+    // Any other site: only the background check, nothing else.
     const s = loadSettings();
     const due = !s.lastAutoCheck || Date.now() - new Date(s.lastAutoCheck).getTime() > s.autoCheckHours * 3600 * 1000;
     const hasAh = Object.values(loadList().items).some((it) => BROWSER_STORES.has(it.store));
@@ -1055,7 +1060,7 @@
   });
   GM_registerMenuCommand('GitHub koppelen', connectGithub);
   GM_registerMenuCommand('Watchlist nu naar GitHub sturen', () => (loadGh().token ? syncNow(true) : connectGithub()));
-  GM_registerMenuCommand('ntfy instellen (AH-meldingen naar je telefoon)', () => {
+  GM_registerMenuCommand('ntfy instellen (meldingen naar je telefoon)', () => {
     const s = loadSettings();
     const t = prompt('Je ntfy-topic (leeg = geen pushmeldingen vanuit de browser):', s.ntfyTopic || '');
     if (t == null) return;
