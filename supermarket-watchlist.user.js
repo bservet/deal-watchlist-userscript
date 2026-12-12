@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Supermarket Deal Watchlist (AH, Jumbo, Dirk, PLUS, HEMA)
 // @namespace    deals.watchlist
-// @version      0.7.0
+// @version      0.8.0
 // @updateURL    https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @downloadURL  https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @description  Add products from ah.nl, jumbo.com, dirk.nl, plus.nl and hema.nl to one watchlist. Tracks price, promos and price history, checks for deals and can export the list.
@@ -10,6 +10,7 @@
 // @match        https://www.dirk.nl/*
 // @match        https://www.plus.nl/*
 // @match        https://www.hema.nl/*
+// @match        *://*/*
 // @connect      www.ah.nl
 // @connect      www.jumbo.com
 // @connect      www.dirk.nl
@@ -425,7 +426,12 @@
   const HOST_TO_STORE = { 'www.ah.nl': 'ah', 'www.jumbo.com': 'jumbo', 'www.dirk.nl': 'dirk', 'www.plus.nl': 'plus', 'www.hema.nl': 'hema' };
   const STORE = HOST_TO_STORE[location.hostname];
   const SITE = ADAPTERS[STORE];
-  if (!SITE) return;
+  // On every other site the script only runs the silent background check for AH
+  // (normal requests from your own browser), at most every autoCheckHours. No UI there.
+  const BACKGROUND = !SITE;
+  if (BACKGROUND && window.top !== window.self) return;
+  // The PC task opens a page with #dw-check to run the AH check now, even if the last one was < 12 h ago.
+  const FORCE_CHECK = location.hash === '#dw-check';
 
   // ---------- storage ----------
   const loadList = () => {
@@ -490,7 +496,7 @@
   const isDeal = (it) => !!dealReason(it);
 
   // ---------- styles ----------
-  GM_addStyle(`
+  if (!BACKGROUND) GM_addStyle(`
     .dw-host { position: relative !important; }
     .dw-btn { all: unset; box-sizing: border-box; position: absolute; top: 6px; left: 6px; z-index: 60;
       width: 30px; height: 30px; border-radius: 50%; background: #fff; border: 1px solid #c8c8c8; color: #666;
@@ -530,6 +536,7 @@
 
   let toastTimer;
   function toast(msg, err) {
+    if (BACKGROUND) { if (err) console.warn('[deal-watchlist]', msg); return; }
     let t = $('#dw-toast');
     if (!t) { t = document.createElement('div'); t.id = 'dw-toast'; document.body.appendChild(t); }
     t.textContent = msg;
@@ -567,6 +574,7 @@
   }
 
   function refreshButtons() {
+    if (BACKGROUND) return;
     $$('.dw-btn').forEach(paintButton);
     updateFab();
   }
@@ -619,7 +627,7 @@
   }
 
   let lastHref = location.href, scanTimer;
-  new MutationObserver(() => {
+  if (!BACKGROUND) new MutationObserver(() => {
     if (location.href !== lastHref) { lastHref = location.href; seenThisPage.clear(); }
     clearTimeout(scanTimer);
     scanTimer = setTimeout(scan, 300);
@@ -989,7 +997,7 @@
       title: fresh.length === 1 ? 'Deal op je watchlist' : `${fresh.length} deals op je watchlist`,
       text: fresh.slice(0, 5).map(line).join('\n') + (fresh.length > 5 ? `\n+${fresh.length - 5} meer` : ''),
       timeout: 15000,
-      onclick: () => { window.focus(); if (!$('#dw-panel')) renderPanel(); },
+      onclick: () => { window.focus(); if (BACKGROUND) window.open(fresh.length === 1 ? fresh[0].url : 'https://www.ah.nl/', '_blank'); else if (!$('#dw-panel')) renderPanel(); },
     });
     if (settings.ntfyTopic) {
       GM_xmlhttpRequest({
@@ -1003,6 +1011,14 @@
   }
 
   // ---------- menu, sync, start ----------
+  if (BACKGROUND) {
+    // Any other site: only the AH background check, nothing else.
+    const s = loadSettings();
+    const due = !s.lastAutoCheck || Date.now() - new Date(s.lastAutoCheck).getTime() > s.autoCheckHours * 3600 * 1000;
+    const hasAh = Object.values(loadList().items).some((it) => BROWSER_STORES.has(it.store));
+    if (s.autoCheck && (due || FORCE_CHECK) && hasAh) setTimeout(() => checkAll(true), FORCE_CHECK ? 5000 : 15000 + Math.random() * 10000);
+    return;
+  }
   GM_registerMenuCommand('Open watchlist', togglePanel);
   GM_registerMenuCommand('Prijzen nu checken', () => checkAll(false));
   GM_registerMenuCommand('Automatisch checken aan/uit', () => {
