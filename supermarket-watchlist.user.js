@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Supermarket Deal Watchlist (AH, Jumbo, Dirk, PLUS, HEMA)
 // @namespace    deals.watchlist
-// @version      0.6.1
+// @version      0.6.2
 // @updateURL    https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @downloadURL  https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @description  Add products from ah.nl, jumbo.com, dirk.nl, plus.nl and hema.nl to one watchlist. Tracks price, promos and price history, checks for deals and can export the list.
@@ -394,6 +394,13 @@
         }
         let validity = null;
         const raw = $$('script:not([src])', doc).map((s) => s.textContent).join('\n').replace(/\\+"/g, '"');
+        // In-store-only products (fresh food) have no price in JSON-LD; take the first price valid today from the page data.
+        if (!prices.length) {
+          const today = new Date().toISOString().slice(0, 10);
+          for (const pm of raw.matchAll(/"toIncludingVat":([0-9.]+),"validFrom":"([0-9-]{10})[^"]*","validTo":"([0-9-]{10})/g)) {
+            if (pm[2] <= today && today <= pm[3]) { prices.push(parseFloat(pm[1])); break; }
+          }
+        }
         const m = label && raw.match(new RegExp('"validFrom":"([0-9-]{10})[^"]*","validTo":"([0-9-]{10})[^"]*"(?:(?!"validFrom")[\\s\\S]){0,400}?"actionSigning":"' + label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '"'));
         if (m) validity = `${m[1]} t/m ${m[2]}`;
         return {
