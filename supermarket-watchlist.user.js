@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Supermarket Deal Watchlist (AH, Jumbo, Dirk, PLUS, HEMA)
 // @namespace    deals.watchlist
-// @version      0.8.0
+// @version      0.8.1
 // @updateURL    https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @downloadURL  https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @description  Add products from ah.nl, jumbo.com, dirk.nl, plus.nl and hema.nl to one watchlist. Tracks price, promos and price history, checks for deals and can export the list.
@@ -1011,6 +1011,11 @@
   }
 
   // ---------- menu, sync, start ----------
+  // Opens the latest version from GitHub (the query skips GitHub's 5-minute cache); Tampermonkey shows its update page.
+  const SCRIPT_URL = 'https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js';
+  GM_registerMenuCommand(`Script bijwerken (nu v${typeof GM_info !== 'undefined' ? GM_info.script.version : '?'})`, () => {
+    window.open(`${SCRIPT_URL}?t=${Date.now()}`, '_blank');
+  });
   if (BACKGROUND) {
     // Any other site: only the AH background check, nothing else.
     const s = loadSettings();
