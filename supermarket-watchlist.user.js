@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Supermarket Deal Watchlist (AH, Jumbo, Dirk, PLUS, HEMA)
 // @namespace    deals.watchlist
-// @version      0.6.0
+// @version      0.6.1
 // @updateURL    https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @downloadURL  https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @description  Add products from ah.nl, jumbo.com, dirk.nl, plus.nl and hema.nl to one watchlist. Tracks price, promos and price history, checks for deals and can export the list.
@@ -683,7 +683,7 @@
         <button data-act="close">✕</button>
       </header>
       <div class="dw-body">${rows || '<p>Nog niets. Klik op ☆ bij een product om het te volgen.</p>'}</div>
-      <footer>Automatisch checken: ${settings.autoCheck ? `aan, elke ${settings.autoCheckHours} uur` : 'uit'} · laatste check ${settings.lastAutoCheck ? new Date(settings.lastAutoCheck).toLocaleString('nl-NL') : 'nog niet'}<br>${ghStatus()}</footer>`;
+      <footer>Automatisch checken: ${settings.autoCheck ? `aan, elke ${settings.autoCheckHours} uur` : 'uit'} · laatste check ${settings.lastAutoCheck ? new Date(settings.lastAutoCheck).toLocaleString('nl-NL') : 'nog niet'}<br>${ghStatus()} · script v${esc(typeof GM_info !== 'undefined' ? GM_info.script.version : '?')}</footer>`;
   }
 
   function onPanelClick(e) {
@@ -984,9 +984,6 @@
   // ---------- menu, sync, start ----------
   GM_registerMenuCommand('Open watchlist', togglePanel);
   GM_registerMenuCommand('Prijzen nu checken', () => checkAll(false));
-  GM_registerMenuCommand('Backup: export JSON', exportJson);
-  GM_registerMenuCommand('Backup: export CSV', exportCsv);
-  GM_registerMenuCommand('Backup: import JSON', importJson);
   GM_registerMenuCommand('Automatisch checken aan/uit', () => {
     const s = loadSettings();
     s.autoCheck = !s.autoCheck;

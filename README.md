@@ -25,7 +25,7 @@ Tampermonkey checks this repository for a newer version by itself (about once a 
   - set a **target price** ("doel"). It works alongside the dropdown, so you get an alert when the price drops to or below it, whatever the promotion
   - remove the product
 - **Prijzen checken** in the panel checks all prices now.
-- The Tampermonkey menu has the rest: GitHub koppelen, switches for auto-check and notifications, and backups (export JSON or CSV, import JSON). With GitHub sync on, you don't need the backups for the daily checker.
+- The Tampermonkey menu has the rest: GitHub koppelen, sending the list to GitHub now, and switches for auto-check and notifications. Your list is backed up in GitHub (with full history), so there are no separate backup buttons.
 
 ## Connect to the daily cloud checker (automatic sync)
 
@@ -52,7 +52,7 @@ The token is stored only in Tampermonkey on this computer, and it can do nothing
 
 ## Data
 
-Everything is stored in Tampermonkey's own storage for this script and shared across all five sites. Nothing is sent anywhere except normal page requests to the shops and, once connected, the list of products and watch settings to your own GitHub repository. *Backup: export JSON* (Tampermonkey menu) gives the full local data, including history.
+Everything is stored in Tampermonkey's own storage for this script and shared across all five sites. Nothing is sent anywhere except normal page requests to the shops and, once connected, the list of products and watch settings to your own GitHub repository. The GitHub copy has the full change history of your list.
 
 ```
 { version: 1, items: { "ah:wi238834": {
