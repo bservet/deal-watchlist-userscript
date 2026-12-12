@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Supermarket Deal Watchlist (AH, Jumbo, Dirk, PLUS, HEMA)
 // @namespace    deals.watchlist
-// @version      0.8.1
+// @version      0.8.2
 // @updateURL    https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @downloadURL  https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @description  Add products from ah.nl, jumbo.com, dirk.nl, plus.nl and hema.nl to one watchlist. Tracks price, promos and price history, checks for deals and can export the list.
@@ -431,7 +431,9 @@
   const BACKGROUND = !SITE;
   if (BACKGROUND && window.top !== window.self) return;
   // The PC task opens a page with #dw-check to run the AH check now, even if the last one was < 12 h ago.
-  const FORCE_CHECK = location.hash === '#dw-check';
+  // #dw-test does the same and also sends a summary to ntfy, even without deals.
+  const TEST_RUN = location.hash === '#dw-test';
+  const FORCE_CHECK = location.hash === '#dw-check' || TEST_RUN;
 
   // ---------- storage ----------
   const loadList = () => {
@@ -940,10 +942,10 @@
   }
 
   let checking = false;
-  async function checkAll(silent) {
+  async function checkAll(silent, ignoreLock) {
     if (checking) return;
     const lock = GM_getValue(LOCK_KEY, 0);
-    if (Date.now() - lock < 10 * 60 * 1000) { if (!silent) toast('Er loopt al een check in een ander tabblad'); return; }
+    if (!ignoreLock && Date.now() - lock < 10 * 60 * 1000) { if (!silent) toast('Er loopt al een check in een ander tabblad'); return; }
     checking = true;
     GM_setValue(LOCK_KEY, Date.now());
     const keys = Object.keys(loadList().items).filter((k) => !silent || BROWSER_STORES.has(loadList().items[k].store));
@@ -1010,6 +1012,24 @@
     }
   }
 
+  // Test run from the PC task: report every AH product to ntfy, deal or not.
+  function sendTestSummary() {
+    const topic = loadSettings().ntfyTopic;
+    const ah = Object.values(loadList().items).filter((it) => BROWSER_STORES.has(it.store));
+    const fresh = (it) => it.lastCheckedAt && Date.now() - new Date(it.lastCheckedAt).getTime() < 10 * 60 * 1000;
+    const okCount = ah.filter((it) => fresh(it) && !it.lastError).length;
+    const lines = ah.map((it) => !fresh(it) ? `✗ AH: ${it.name}: niet gecheckt`
+      : it.lastError ? `✗ AH: ${it.name}: ${String(it.lastError).slice(0, 80)}`
+      : `✓ AH: ${it.name} ${euro(it.price)}${it.promo ? ` (${it.promo.label})` : ''}${isDeal(it) ? ' → deal' : ''}`);
+    if (!topic) { console.warn('[deal-watchlist] test: geen ntfy-topic ingesteld', lines); return; }
+    GM_xmlhttpRequest({
+      method: 'POST',
+      url: `https://ntfy.sh/${encodeURIComponent(topic)}?title=${encodeURIComponent(`Test AH-check in Edge: ${okCount} ok, ${ah.length - okCount} mislukt`)}`,
+      headers: { Tags: 'test_tube', Priority: '2' },
+      data: lines.join('\n') || 'geen AH-producten op je watchlist',
+    });
+  }
+
   // ---------- menu, sync, start ----------
   // Opens the latest version from GitHub (the query skips GitHub's 5-minute cache); Tampermonkey shows its update page.
   const SCRIPT_URL = 'https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js';
@@ -1021,7 +1041,8 @@
     const s = loadSettings();
     const due = !s.lastAutoCheck || Date.now() - new Date(s.lastAutoCheck).getTime() > s.autoCheckHours * 3600 * 1000;
     const hasAh = Object.values(loadList().items).some((it) => BROWSER_STORES.has(it.store));
-    if (s.autoCheck && (due || FORCE_CHECK) && hasAh) setTimeout(() => checkAll(true), FORCE_CHECK ? 5000 : 15000 + Math.random() * 10000);
+    if (TEST_RUN) setTimeout(() => checkAll(true, true).then(sendTestSummary), 5000);
+    else if (s.autoCheck && (due || FORCE_CHECK) && hasAh) setTimeout(() => checkAll(true), FORCE_CHECK ? 5000 : 15000 + Math.random() * 10000);
     return;
   }
   GM_registerMenuCommand('Open watchlist', togglePanel);
