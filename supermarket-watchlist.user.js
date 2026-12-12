@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Supermarket Deal Watchlist (AH, Jumbo, Dirk, PLUS, HEMA)
 // @namespace    deals.watchlist
-// @version      0.6.2
+// @version      0.7.0
 // @updateURL    https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @downloadURL  https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @description  Add products from ah.nl, jumbo.com, dirk.nl, plus.nl and hema.nl to one watchlist. Tracks price, promos and price history, checks for deals and can export the list.
@@ -15,6 +15,7 @@
 // @connect      www.dirk.nl
 // @connect      www.hema.nl
 // @connect      api.github.com
+// @connect      ntfy.sh
 // @grant        GM_getValue
 // @grant        GM_setValue
 // @grant        GM_addValueChangeListener
@@ -52,7 +53,10 @@
   const GH_KEY = 'github.v1';
   const GH_DEFAULT = { repo: 'bservet/deal-checker', path: 'watchlist.json', token: '', lastJson: null, lastSyncAt: null, lastError: null };
   const HISTORY_MAX = 200;
-  const DEFAULT_SETTINGS = { autoCheck: true, autoCheckHours: 12, notify: true, lastAutoCheck: null };
+  const DEFAULT_SETTINGS = { autoCheck: true, autoCheckHours: 12, notify: true, lastAutoCheck: null, ntfyTopic: '' };
+  // Shops that block automated checkers: these are checked here, in your own browser, and their deals pushed to ntfy.
+  // All other shops are checked by the daily checker on your PC, which does its own ntfy pushes.
+  const BROWSER_STORES = new Set(['ah']);
 
   // ---------- small helpers ----------
   const $ = (s, r = document) => r.querySelector(s);
@@ -690,7 +694,7 @@
         <button data-act="close">✕</button>
       </header>
       <div class="dw-body">${rows || '<p>Nog niets. Klik op ☆ bij een product om het te volgen.</p>'}</div>
-      <footer>Automatisch checken: ${settings.autoCheck ? `aan, elke ${settings.autoCheckHours} uur` : 'uit'} · laatste check ${settings.lastAutoCheck ? new Date(settings.lastAutoCheck).toLocaleString('nl-NL') : 'nog niet'}<br>${ghStatus()} · script v${esc(typeof GM_info !== 'undefined' ? GM_info.script.version : '?')}</footer>`;
+      <footer>Automatisch checken (AH, in je browser): ${settings.autoCheck ? `aan, elke ${settings.autoCheckHours} uur` : 'uit'} · laatste check ${settings.lastAutoCheck ? new Date(settings.lastAutoCheck).toLocaleString('nl-NL') : 'nog niet'}<br>${ghStatus()} · script v${esc(typeof GM_info !== 'undefined' ? GM_info.script.version : '?')}</footer>`;
   }
 
   function onPanelClick(e) {
@@ -934,7 +938,7 @@
     if (Date.now() - lock < 10 * 60 * 1000) { if (!silent) toast('Er loopt al een check in een ander tabblad'); return; }
     checking = true;
     GM_setValue(LOCK_KEY, Date.now());
-    const keys = Object.keys(loadList().items);
+    const keys = Object.keys(loadList().items).filter((k) => !silent || BROWSER_STORES.has(loadList().items[k].store));
     let ok = 0, fail = 0, skipped = 0;
     try {
       for (const [i, key] of keys.entries()) {
@@ -973,6 +977,7 @@
     const list = loadList();
     const fresh = [];
     for (const it of Object.values(list.items)) {
+      if (!BROWSER_STORES.has(it.store)) continue; // the daily checker alerts for these
       if (!isDeal(it)) { it.lastAlertKey = null; continue; }
       const k = `${it.promo?.label || ''}|${it.price}`;
       if (it.lastAlertKey !== k) { fresh.push(it); it.lastAlertKey = k; }
@@ -986,6 +991,15 @@
       timeout: 15000,
       onclick: () => { window.focus(); if (!$('#dw-panel')) renderPanel(); },
     });
+    if (settings.ntfyTopic) {
+      GM_xmlhttpRequest({
+        method: 'POST',
+        url: `https://ntfy.sh/${encodeURIComponent(settings.ntfyTopic)}?title=${encodeURIComponent(fresh.length === 1 ? `Deal: ${fresh[0].name}` : `${fresh.length} nieuwe AH-deals`)}`,
+        headers: { Tags: 'shopping_cart', ...(fresh.length === 1 ? { Click: fresh[0].url } : {}) },
+        data: fresh.map(line).join('\n'),
+        onerror: () => toast('ntfy-melding versturen mislukt', true),
+      });
+    }
   }
 
   // ---------- menu, sync, start ----------
@@ -999,6 +1013,14 @@
   });
   GM_registerMenuCommand('GitHub koppelen', connectGithub);
   GM_registerMenuCommand('Watchlist nu naar GitHub sturen', () => (loadGh().token ? syncNow(true) : connectGithub()));
+  GM_registerMenuCommand('ntfy instellen (AH-meldingen naar je telefoon)', () => {
+    const s = loadSettings();
+    const t = prompt('Je ntfy-topic (leeg = geen pushmeldingen vanuit de browser):', s.ntfyTopic || '');
+    if (t == null) return;
+    s.ntfyTopic = t.trim();
+    saveSettings(s);
+    toast(s.ntfyTopic ? 'ntfy ingesteld' : 'ntfy uitgezet');
+  });
   GM_registerMenuCommand('Meldingen aan/uit', () => {
     const s = loadSettings();
     s.notify = !s.notify;
