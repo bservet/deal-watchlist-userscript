@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Supermarket Deal Watchlist (AH, Jumbo, Dirk, PLUS, HEMA)
 // @namespace    deals.watchlist
-// @version      0.9.0
+// @version      0.9.1
 // @updateURL    https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @downloadURL  https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @description  Add products from ah.nl, jumbo.com, dirk.nl, plus.nl and hema.nl to one watchlist. Checks your watchlist in the background while you browse and pushes deals to your phone (ntfy).
@@ -572,7 +572,7 @@
     const on = !!loadList().items[b.dataset.key];
     b.classList.toggle('dw-on', on);
     const pdp = b.classList.contains('dw-pdp');
-    b.textContent = pdp ? (on ? '★ Op je watchlist' : '☆ Volg deze aanbieding') : (on ? '★' : '☆');
+    b.textContent = pdp ? (on ? '★ Op je watchlist' : '☆ Volg aanbiedingen voor dit product') : (on ? '★' : '☆');
     b.title = on ? 'Verwijder van watchlist' : 'Voeg toe aan watchlist';
   }
 
