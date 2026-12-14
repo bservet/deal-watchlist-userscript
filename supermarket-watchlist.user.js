@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Supermarket Deal Watchlist (AH, Jumbo, Dirk, PLUS, HEMA)
 // @namespace    deals.watchlist
-// @version      0.9.1
+// @version      0.9.2
 // @updateURL    https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @downloadURL  https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @description  Add products from ah.nl, jumbo.com, dirk.nl, plus.nl and hema.nl to one watchlist. Checks your watchlist in the background while you browse and pushes deals to your phone (ntfy).
@@ -54,7 +54,7 @@
   const GH_KEY = 'github.v1';
   const GH_DEFAULT = { repo: 'bservet/deal-checker', path: 'watchlist.json', token: '', lastJson: null, lastSyncAt: null, lastError: null };
   const HISTORY_MAX = 200;
-  const DEFAULT_SETTINGS = { autoCheck: true, autoCheckHours: 12, notify: true, lastAutoCheck: null, ntfyTopic: '' };
+  const DEFAULT_SETTINGS = { autoCheck: true, autoCheckHours: 6, notify: true, lastAutoCheck: null, ntfyTopic: '' };
   // Shops that block automated checkers: these are checked here, in your own browser, and their deals pushed to ntfy.
   // All other shops are checked by the daily checker on your PC, which does its own ntfy pushes.
   // Shops the script checks itself, in the background, from any site (PLUS only while you're on plus.nl).
@@ -442,7 +442,15 @@
     return l && l.items ? l : { version: 1, items: {} };
   };
   const saveList = (l) => { GM_setValue(LIST_KEY, l); scheduleSync(); };
-  const loadSettings = () => Object.assign({}, DEFAULT_SETTINGS, GM_getValue(SETTINGS_KEY, {}));
+  const loadSettings = () => {
+    const s = Object.assign({}, DEFAULT_SETTINGS, GM_getValue(SETTINGS_KEY, {}));
+    if (s.autoCheckHours === 12) s.autoCheckHours = 6; // old default
+    return s;
+  };
+  // Send deal pushes shortly after you add a product or change what it's watched for,
+  // instead of waiting for the next background check. The delay lets you set the options first.
+  let notifyTimer;
+  const scheduleNotify = () => { clearTimeout(notifyTimer); notifyTimer = setTimeout(() => notifyDeals(), 60 * 1000); };
   const saveSettings = (s) => GM_setValue(SETTINGS_KEY, s);
   const keyOf = (p) => `${p.store}:${p.productId}`;
 
@@ -482,6 +490,7 @@
     if (g.deleted && g.deleted[key]) { delete g.deleted[key]; saveGh(g); }
     saveList(list);
     toast(`Toegevoegd: ${item.name || key}`);
+    scheduleNotify();
     setTimeout(() => openAndFocus(key), 0); // after the button refresh, which re-renders the panel
   }
 
@@ -590,7 +599,7 @@
     const list = loadList();
     if (!list.items[key]) return;
     seenThisPage.add(key);
-    if (recordObservation(list.items[key], p)) saveList(list);
+    if (recordObservation(list.items[key], p)) { saveList(list); scheduleNotify(); }
   }
 
   function scan() {
@@ -724,6 +733,7 @@
       list.items[wkey].lastAlertKey = null;
       saveList(list);
       toast(`Melding bij: ${WATCH_OPTIONS[e.target.value].label}`);
+      scheduleNotify();
       updateFab();
       return;
     }
@@ -736,6 +746,7 @@
     list.items[key].lastAlertKey = null;
     saveList(list);
     toast('Doelprijs opgeslagen');
+    scheduleNotify();
     updateFab();
   }
 
