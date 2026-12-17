@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Supermarket Deal Watchlist (AH, Jumbo, Dirk, PLUS, HEMA)
 // @namespace    deals.watchlist
-// @version      0.9.2
+// @version      0.9.3
 // @updateURL    https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @downloadURL  https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @description  Add products from ah.nl, jumbo.com, dirk.nl, plus.nl and hema.nl to one watchlist. Checks your watchlist in the background while you browse and pushes deals to your phone (ntfy).
@@ -773,8 +773,9 @@
 
   function ghApi(method, url, token, body) {
     return new Promise((resolve, reject) => GM_xmlhttpRequest({
-      method, url, timeout: 20000,
-      headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', ...(body ? { 'Content-Type': 'application/json' } : {}) },
+      // GitHub lets browsers cache file reads for 60 s; a cached (old) version makes the next save fail with a conflict.
+      method, url: method === 'GET' ? `${url}${url.includes('?') ? '&' : '?'}_=${Date.now()}` : url, timeout: 20000, nocache: true,
+      headers: { Authorization: `Bearer ${token}`, Accept: 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28', 'Cache-Control': 'no-cache', ...(body ? { 'Content-Type': 'application/json' } : {}) },
       data: body ? JSON.stringify(body) : undefined,
       onload: (r) => { let j = null; try { j = JSON.parse(r.responseText); } catch (e) { /* empty */ } resolve({ status: r.status, json: j }); },
       onerror: () => reject(new Error('netwerkfout')),
@@ -825,7 +826,8 @@
     syncing = true;
     const url = `https://api.github.com/repos/${g.repo}/contents/${g.path}`;
     try {
-      for (let attempt = 0; attempt < 2; attempt++) {
+      for (let attempt = 0; attempt < 4; attempt++) {
+        if (attempt) await sleep(2000 * attempt);
         const cur = await ghApi('GET', url, g.token);
         if (cur.status === 401) throw new Error('token ongeldig of verlopen');
         if (cur.status !== 200 && cur.status !== 404) throw new Error(`GitHub ${cur.status}${cur.json?.message ? ': ' + cur.json.message : ''}`);
