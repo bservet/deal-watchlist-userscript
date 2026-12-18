@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Supermarket Deal Watchlist (AH, Jumbo, Dirk, PLUS, HEMA)
 // @namespace    deals.watchlist
-// @version      0.9.4
+// @version      0.9.5
 // @updateURL    https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @downloadURL  https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @description  Add products from ah.nl, jumbo.com, dirk.nl, plus.nl and hema.nl to one watchlist. Checks your watchlist in the background while you browse and pushes deals to your phone (ntfy).
@@ -460,6 +460,12 @@
     if (!p.promoLabel && p.originalPrice != null && p.originalPrice > p.price) p.promoLabel = 'Korting';
     const at = nowIso();
     for (const f of ['name', 'image', 'unit', 'url']) if (p[f]) item[f] = p[f];
+    // A promotion that starts later (AH shows next week's Bonus): keep today's price, remember the promo as upcoming.
+    const start = (String(p.promoValidity || '').match(/^(\d{4}-\d{2}-\d{2})/) || [])[1];
+    if (p.promoLabel && start && start > at.slice(0, 10)) {
+      item.upcoming = { label: p.promoLabel, validity: p.promoValidity, price: p.price };
+      p = Object.assign({}, p, { price: p.originalPrice ?? p.price, originalPrice: null, promoLabel: null, promoValidity: null });
+    } else item.upcoming = null;
     item.price = p.price;
     item.originalPrice = p.originalPrice ?? null;
     item.promo = p.promoLabel ? { label: p.promoLabel, validity: p.promoValidity || null } : null;
@@ -697,7 +703,8 @@
           <a href="${/^https:\/\//.test(it.url || '') ? esc(it.url) : '#'}" target="_blank" rel="noopener">${esc(it.name || it.key)}</a>
           ${it.unit ? `<span class="dw-meta"> · ${esc(it.unit)}</span>` : ''}
           ${it.promo ? `<div><span class="dw-promo" ${isDeal(it) ? '' : 'style="background:#999" title="Aanbieding, maar niet wat je zoekt"'}>${esc(it.promo.label)}</span> <span class="dw-meta">${esc(it.promo.validity || '')}</span></div>` : ''}
-          <div class="dw-meta">laagste ${euro(it.lowestPrice)} · gezien ${it.lastSeenAt ? new Date(it.lastSeenAt).toLocaleString('nl-NL') : '–'}${it.lastError ? ` · <span style="color:#b00020">${esc(it.lastError)}</span>` : ''}</div>
+          ${it.upcoming ? `<div><span class="dw-promo" style="background:#fff;color:#555;border:1px dashed #999" title="Deze aanbieding is nog niet begonnen. Je krijgt een melding als hij ingaat en past bij je keuze.">binnenkort: ${esc(it.upcoming.label)}${it.upcoming.price != null ? ` (${euro(it.upcoming.price)})` : ''}</span> <span class="dw-meta">${esc(it.upcoming.validity || '')}</span></div>` : ''}
+          <div class="dw-meta">laagste ${euro(it.lowestPrice)} · prijs van ${it.lastSeenAt ? new Date(it.lastSeenAt).toLocaleString('nl-NL') : '–'}${it.lastError && (!it.lastSeenAt || it.lastCheckedAt > it.lastSeenAt) ? ` · <span style="color:#b00020">check ${it.lastCheckedAt ? new Date(it.lastCheckedAt).toLocaleString('nl-NL', { hour: '2-digit', minute: '2-digit' }) : ''} mislukt: ${esc(it.lastError)}</span>` : ''}</div>
         </div>
         <div class="dw-price">
           ${it.originalPrice && it.originalPrice !== it.price ? `<s>${euro(it.originalPrice)}</s>` : ''}<b>${euro(it.price)}</b><br>
@@ -945,10 +952,16 @@
     });
   }
 
+  const AH_VISIT_NEEDED = 'AH vroeg om een beveiligingscheck; wordt gecheckt zodra je ah.nl opent';
   async function fetchProduct(it) {
     const a = ADAPTERS[it.store];
     if (a.fetchable) {
-      const doc = new DOMParser().parseFromString(await gmGet(it.url), 'text/html');
+      // On the shop's own site, read the page like the site itself does (with your normal session there).
+      const html = it.store === STORE
+        ? await fetch(it.url, { credentials: 'include' }).then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.text(); })
+        : await gmGet(it.url);
+      const doc = new DOMParser().parseFromString(html, 'text/html');
+      if (it.store === 'ah' && html.length < 20000 && !doc.title) throw new Error(AH_VISIT_NEEDED);
       const p = a.parseProductPage(doc, it.url);
       if (!p || p.price == null) {
         // Say what the shop sent instead, e.g. a block page or a "product not available" page.
@@ -962,13 +975,13 @@
   }
 
   let checking = false;
-  async function checkAll(silent, ignoreLock) {
+  async function checkAll(silent, ignoreLock, onlyStore) {
     if (checking) return;
     const lock = GM_getValue(LOCK_KEY, 0);
     if (!ignoreLock && Date.now() - lock < 10 * 60 * 1000) { if (!silent) toast('Er loopt al een check in een ander tabblad'); return; }
     checking = true;
     GM_setValue(LOCK_KEY, Date.now());
-    const keys = Object.keys(loadList().items).filter((k) => !silent || BROWSER_STORES.has(loadList().items[k].store));
+    const keys = Object.keys(loadList().items).filter((k) => (!silent || BROWSER_STORES.has(loadList().items[k].store)) && (!onlyStore || loadList().items[k].store === onlyStore));
     let ok = 0, fail = 0, skipped = 0;
     const failedKeys = [];
     // Spread requests per shop like a person clicking through (AH refuses quick series of page loads).
@@ -994,12 +1007,13 @@
         await pause(it.store);
       }
       // Try failed products once more after a minute.
-      if (failedKeys.length) {
+      if (failedKeys.some((k) => loadList().items[k]?.lastError !== AH_VISIT_NEEDED)) {
         await sleep(60000);
         for (const key of failedKeys) {
           const it = loadList().items[key];
           if (!it) continue;
           let p = null;
+          if (it.lastError === AH_VISIT_NEEDED) continue;
           try { p = await fetchProduct(it); } catch (e) { /* keep first error */ }
           GM_setValue(LOCK_KEY, Date.now());
           if (p && p.price != null) {
@@ -1127,5 +1141,7 @@
 
   const s = loadSettings();
   const due = !s.lastAutoCheck || Date.now() - new Date(s.lastAutoCheck).getTime() > s.autoCheckHours * 3600 * 1000;
-  if (s.autoCheck && due && Object.keys(loadList().items).length) setTimeout(() => checkAll(true), 8000);
+  const stale = (it) => !it.lastSeenAt || Date.now() - new Date(it.lastSeenAt).getTime() > s.autoCheckHours * 3600 * 1000;
+  const ahStale = STORE === 'ah' && Object.values(loadList().items).some((it) => it.store === 'ah' && (stale(it) || it.lastError));
+  if (s.autoCheck && (due || ahStale) && Object.keys(loadList().items).length) setTimeout(() => checkAll(true, false, ahStale && !due ? 'ah' : null), 8000);
 })();
