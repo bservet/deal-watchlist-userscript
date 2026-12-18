@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Supermarket Deal Watchlist (AH, Jumbo, Dirk, PLUS, HEMA)
 // @namespace    deals.watchlist
-// @version      0.9.5
+// @version      0.9.6
 // @updateURL    https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @downloadURL  https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @description  Add products from ah.nl, jumbo.com, dirk.nl, plus.nl and hema.nl to one watchlist. Checks your watchlist in the background while you browse and pushes deals to your phone (ntfy).
@@ -464,6 +464,11 @@
     const start = (String(p.promoValidity || '').match(/^(\d{4}-\d{2}-\d{2})/) || [])[1];
     if (p.promoLabel && start && start > at.slice(0, 10)) {
       item.upcoming = { label: p.promoLabel, validity: p.promoValidity, price: p.price };
+      // Older versions stored this upcoming promo as if it were current: drop those entries.
+      if (item.history) {
+        item.history = item.history.filter((h) => !(h.promo === p.promoLabel && h.price === p.price));
+        item.lowestPrice = item.history.length ? Math.min(...item.history.map((h) => h.price)) : null;
+      }
       p = Object.assign({}, p, { price: p.originalPrice ?? p.price, originalPrice: null, promoLabel: null, promoValidity: null });
     } else item.upcoming = null;
     item.price = p.price;
@@ -512,6 +517,22 @@
   }
 
   const isDeal = (it) => !!dealReason(it);
+
+  // Best earlier promotion in the price history: lowest price per item after the promo discount.
+  function bestPastDeal(it) {
+    const h = it.history || [];
+    const curPromo = it.promo?.label || null;
+    let best = null;
+    h.forEach((e, i) => {
+      if (!e.promo) return;
+      if (i === h.length - 1 && e.promo === curPromo) return; // the current promotion is not "earlier"
+      const d = promoDiscount(e.promo, e.price, e.originalPrice);
+      // "1+1 gratis" doesn't change the shelf price; "voor 3.99" / "30% korting" already lowered it.
+      const unit = d != null && /gratis|halve prijs/i.test(e.promo) ? e.price * (1 - d) : e.price;
+      if (!best || unit < best.unit) best = { ...e, unit };
+    });
+    return best;
+  }
 
   // ---------- styles ----------
   if (!BACKGROUND) GM_addStyle(`
@@ -704,6 +725,7 @@
           ${it.unit ? `<span class="dw-meta"> · ${esc(it.unit)}</span>` : ''}
           ${it.promo ? `<div><span class="dw-promo" ${isDeal(it) ? '' : 'style="background:#999" title="Aanbieding, maar niet wat je zoekt"'}>${esc(it.promo.label)}</span> <span class="dw-meta">${esc(it.promo.validity || '')}</span></div>` : ''}
           ${it.upcoming ? `<div><span class="dw-promo" style="background:#fff;color:#555;border:1px dashed #999" title="Deze aanbieding is nog niet begonnen. Je krijgt een melding als hij ingaat en past bij je keuze.">binnenkort: ${esc(it.upcoming.label)}${it.upcoming.price != null ? ` (${euro(it.upcoming.price)})` : ''}</span> <span class="dw-meta">${esc(it.upcoming.validity || '')}</span></div>` : ''}
+          <div class="dw-meta">${(() => { const b = bestPastDeal(it); return b ? `beste eerdere deal: ${esc(b.promo)}, ${euro(b.price)}${Math.abs(b.unit - b.price) > 0.005 ? ` (≈ ${euro(b.unit)} per stuk)` : ''} op ${new Date(b.at).toLocaleDateString('nl-NL')}` : 'beste eerdere deal: nog niet bekend'; })()}</div>
           <div class="dw-meta">laagste ${euro(it.lowestPrice)} · prijs van ${it.lastSeenAt ? new Date(it.lastSeenAt).toLocaleString('nl-NL') : '–'}${it.lastError && (!it.lastSeenAt || it.lastCheckedAt > it.lastSeenAt) ? ` · <span style="color:#b00020">check ${it.lastCheckedAt ? new Date(it.lastCheckedAt).toLocaleString('nl-NL', { hour: '2-digit', minute: '2-digit' }) : ''} mislukt: ${esc(it.lastError)}</span>` : ''}</div>
         </div>
         <div class="dw-price">
