@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Supermarket Deal Watchlist (AH, Jumbo, Dirk, PLUS, HEMA)
 // @namespace    deals.watchlist
-// @version      0.9.6
+// @version      0.9.7
 // @updateURL    https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @downloadURL  https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @description  Add products from ah.nl, jumbo.com, dirk.nl, plus.nl and hema.nl to one watchlist. Checks your watchlist in the background while you browse and pushes deals to your phone (ntfy).
@@ -1109,15 +1109,43 @@
   // ---------- menu, sync, start ----------
   // Opens the latest version from GitHub (the query skips GitHub's 5-minute cache); Tampermonkey shows its update page.
   const SCRIPT_URL = 'https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js';
-  GM_registerMenuCommand('Test: alles nu checken + samenvatting naar telefoon', () => {
+  // One Tampermonkey menu item that opens a small menu with all actions (Tampermonkey has no submenus).
+  const COMMANDS = [];
+  const cmd = (name, fn) => COMMANDS.push([name, fn]);
+  function openMenu() {
+    document.getElementById('dw-menu')?.remove();
+    const bg = document.createElement('div');
+    bg.id = 'dw-menu';
+    bg.style.cssText = 'position:fixed;inset:0;z-index:2147483647;background:rgba(0,0,0,.35);display:flex;align-items:center;justify-content:center;font:14px/1.4 system-ui,sans-serif;';
+    const box = document.createElement('div');
+    box.style.cssText = 'background:#fff;color:#222;border-radius:10px;padding:14px;min-width:300px;max-width:90vw;box-shadow:0 8px 30px rgba(0,0,0,.3);';
+    const h = document.createElement('div');
+    h.textContent = `Deal Watchlist v${typeof GM_info !== 'undefined' ? GM_info.script.version : '?'}`;
+    h.style.cssText = 'font-weight:600;margin-bottom:8px;';
+    box.appendChild(h);
+    for (const [name, fn] of COMMANDS) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.textContent = name;
+      b.style.cssText = 'display:block;width:100%;text-align:left;margin:4px 0;padding:8px 10px;border:1px solid #ddd;border-radius:6px;background:#f7f7f7;color:#222;cursor:pointer;font:inherit;';
+      b.addEventListener('click', () => { bg.remove(); fn(); });
+      box.appendChild(b);
+    }
+    bg.appendChild(box);
+    bg.addEventListener('click', (e) => { if (e.target === bg) bg.remove(); });
+    document.addEventListener('keydown', function esc(e) { if (e.key === 'Escape') { bg.remove(); document.removeEventListener('keydown', esc); } });
+    document.body.appendChild(bg);
+  }
+  GM_registerMenuCommand('Deal Watchlist…', openMenu);
+  cmd('Test: alles nu checken + samenvatting naar telefoon', () => {
     if (!BACKGROUND) toast('Test gestart, je krijgt zo een melding op je telefoon');
     checkAll(true, true).then(sendTestSummary);
   });
-  GM_registerMenuCommand(`Script bijwerken (nu v${typeof GM_info !== 'undefined' ? GM_info.script.version : '?'})`, () => {
+  cmd('Script bijwerken', () => {
     window.open(`${SCRIPT_URL}?t=${Date.now()}`, '_blank');
   });
   // Available on every site.
-  GM_registerMenuCommand('ntfy instellen (meldingen naar je telefoon)', () => {
+  cmd('ntfy instellen (meldingen naar je telefoon)', () => {
     const s = loadSettings();
     const t = prompt('Je ntfy-topic (leeg = geen pushmeldingen vanuit de browser):', s.ntfyTopic || '');
     if (t == null) return;
@@ -1125,7 +1153,7 @@
     saveSettings(s);
     alert(s.ntfyTopic ? `ntfy ingesteld: ${s.ntfyTopic}` : 'ntfy uitgezet');
   });
-  GM_registerMenuCommand('GitHub koppelen', connectGithub);
+  cmd('GitHub koppelen', connectGithub);
   if (BACKGROUND) {
     // Any other site: only the background check, nothing else.
     const s = loadSettings();
@@ -1135,16 +1163,16 @@
     else if (s.autoCheck && (due || FORCE_CHECK) && hasAh) setTimeout(() => checkAll(true), FORCE_CHECK ? 5000 : 15000 + Math.random() * 10000);
     return;
   }
-  GM_registerMenuCommand('Open watchlist', togglePanel);
-  GM_registerMenuCommand('Prijzen nu checken', () => checkAll(false));
-  GM_registerMenuCommand('Automatisch checken aan/uit', () => {
+  cmd('Open watchlist', togglePanel);
+  cmd('Prijzen nu checken', () => checkAll(false));
+  cmd('Automatisch checken aan/uit', () => {
     const s = loadSettings();
     s.autoCheck = !s.autoCheck;
     saveSettings(s);
     toast(`Automatisch checken ${s.autoCheck ? 'aan' : 'uit'}`);
   });
-  GM_registerMenuCommand('Watchlist nu naar GitHub sturen', () => (loadGh().token ? syncNow(true) : connectGithub()));
-  GM_registerMenuCommand('Meldingen aan/uit', () => {
+  cmd('Watchlist nu naar GitHub sturen', () => (loadGh().token ? syncNow(true) : connectGithub()));
+  cmd('Meldingen aan/uit', () => {
     const s = loadSettings();
     s.notify = !s.notify;
     saveSettings(s);
