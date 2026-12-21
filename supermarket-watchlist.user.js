@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Supermarket Deal Watchlist (AH, Jumbo, Dirk, PLUS, HEMA)
 // @namespace    deals.watchlist
-// @version      0.9.8
+// @version      0.9.9
 // @updateURL    https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @downloadURL  https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @description  Add products from ah.nl, jumbo.com, dirk.nl, plus.nl and hema.nl to one watchlist. Checks your watchlist in the background while you browse and pushes deals to your phone (ntfy).
@@ -750,7 +750,7 @@
           <a href="${/^https:\/\//.test(it.url || '') ? esc(it.url) : '#'}" target="_blank" rel="noopener">${esc(it.name || it.key)}</a>
           ${it.unit ? `<span class="dw-meta"> · ${esc(it.unit)}</span>` : ''}
           ${it.promo ? `<div><span class="dw-promo" ${isDeal(it) ? '' : 'style="background:#999" title="Aanbieding, maar niet wat je zoekt"'}>${esc(it.promo.label)}</span> <span class="dw-meta">${esc(it.promo.validity || '')}</span></div>` : ''}
-          ${it.upcoming ? `<div><span class="dw-promo" style="background:#fff;color:#555;border:1px dashed #999" title="Deze aanbieding is nog niet begonnen. Je krijgt een melding als hij ingaat en past bij je keuze.">binnenkort: ${esc(it.upcoming.label)}${it.upcoming.price != null ? ` (${euro(it.upcoming.price)})` : ''}</span> <span class="dw-meta">${esc(it.upcoming.validity || '')}</span></div>` : ''}
+          ${it.upcoming ? `<div><span class="dw-promo" style="background:#fff;color:#555;border:1px dashed #999" title="Deze aanbieding is nog niet begonnen. Je krijgt een melding als hij ingaat en past bij je keuze.">binnenkort: ${esc(it.upcoming.label)}${it.upcoming.price != null && it.upcoming.price !== it.price && !String(it.upcoming.label).includes(it.upcoming.price.toFixed(2)) && !String(it.upcoming.label).includes(it.upcoming.price.toFixed(2).replace('.', ',')) ? ` (wordt ${euro(it.upcoming.price)})` : ''}</span> <span class="dw-meta">${esc(it.upcoming.validity || '')}</span></div>` : ''}
           <div class="dw-meta">${(() => { const b = bestPastDeal(it); return b ? `beste eerdere deal: ${esc(b.promo)}, ${euro(b.price)}${Math.abs(b.unit - b.price) > 0.005 ? ` (≈ ${euro(b.unit)} per stuk)` : ''} op ${new Date(b.at).toLocaleDateString('nl-NL')}` : 'beste eerdere deal: nog niet bekend'; })()}</div>
           <div class="dw-meta">laagste ${euro(it.lowestPrice)} · prijs van ${it.lastSeenAt ? new Date(it.lastSeenAt).toLocaleString('nl-NL') : '–'}${it.lastError && (!it.lastSeenAt || it.lastCheckedAt > it.lastSeenAt) ? ` · <span style="color:#b00020">check ${it.lastCheckedAt ? new Date(it.lastCheckedAt).toLocaleString('nl-NL', { hour: '2-digit', minute: '2-digit' }) : ''} mislukt: ${esc(it.lastError)}</span>` : ''}</div>
         </div>
