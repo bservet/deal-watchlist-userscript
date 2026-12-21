@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Supermarket Deal Watchlist (AH, Jumbo, Dirk, PLUS, HEMA)
 // @namespace    deals.watchlist
-// @version      0.9.7
+// @version      0.9.8
 // @updateURL    https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @downloadURL  https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @description  Add products from ah.nl, jumbo.com, dirk.nl, plus.nl and hema.nl to one watchlist. Checks your watchlist in the background while you browse and pushes deals to your phone (ntfy).
@@ -454,6 +454,27 @@
   const saveSettings = (s) => GM_setValue(SETTINGS_KEY, s);
   const keyOf = (p) => `${p.store}:${p.productId}`;
 
+  const upcomingStart = (it) => (String(it.upcoming?.validity || '').match(/^(\d{4}-\d{2}-\d{2})/) || [])[1] || null;
+  const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+  // An upcoming promotion whose start date has come: treat it as the current promotion until the next check.
+  function activateStarted(list) {
+    let changed = false;
+    for (const it of Object.values(list.items)) {
+      const start = upcomingStart(it);
+      if (!it.upcoming || !start || start > today()) continue;
+      const u = it.upcoming;
+      if (u.price != null && it.price != null && u.price < it.price) it.originalPrice = it.price;
+      if (u.price != null) it.price = u.price;
+      it.promo = { label: u.label, validity: u.validity };
+      it.upcoming = null;
+      it.history = it.history || [];
+      it.history.push({ at: nowIso(), price: it.price, originalPrice: it.originalPrice ?? null, promo: u.label });
+      it.lowestPrice = it.lowestPrice == null ? it.price : Math.min(it.lowestPrice, it.price);
+      changed = true;
+    }
+    return changed;
+  }
+
   function recordObservation(item, p) {
     if (!p || p.price == null) return false;
     // A struck-through higher price without a label is still a discount.
@@ -461,7 +482,12 @@
     const at = nowIso();
     for (const f of ['name', 'image', 'unit', 'url']) if (p[f]) item[f] = p[f];
     // A promotion that starts later (AH shows next week's Bonus): keep today's price, remember the promo as upcoming.
-    const start = (String(p.promoValidity || '').match(/^(\d{4}-\d{2}-\d{2})/) || [])[1];
+    let start = (String(p.promoValidity || '').match(/^(\d{4}-\d{2}-\d{2})/) || [])[1];
+    // AH tiles show next week's Bonus too, without dates: recognise it from the product page seen earlier.
+    if (!start && p.promoLabel && item.upcoming && p.promoLabel === item.upcoming.label) {
+      start = upcomingStart(item);
+      if (start > at.slice(0, 10)) p = Object.assign({}, p, { promoValidity: item.upcoming.validity });
+    }
     if (p.promoLabel && start && start > at.slice(0, 10)) {
       item.upcoming = { label: p.promoLabel, validity: p.promoValidity, price: p.price };
       // Older versions stored this upcoming promo as if it were current: drop those entries.
@@ -1109,6 +1135,11 @@
   // ---------- menu, sync, start ----------
   // Opens the latest version from GitHub (the query skips GitHub's 5-minute cache); Tampermonkey shows its update page.
   const SCRIPT_URL = 'https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js';
+  {
+    const list = loadList();
+    if (activateStarted(list)) { saveList(list); setTimeout(() => { notifyDeals(); refreshButtons(); }, 3000); }
+  }
+
   // One Tampermonkey menu item that opens a small menu with all actions (Tampermonkey has no submenus).
   const COMMANDS = [];
   const cmd = (name, fn) => COMMANDS.push([name, fn]);
