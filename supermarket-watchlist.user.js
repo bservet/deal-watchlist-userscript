@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Supermarket Deal Watchlist (AH, Jumbo, Dirk, PLUS, HEMA)
 // @namespace    deals.watchlist
-// @version      0.9.9
+// @version      0.10.0
 // @updateURL    https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @downloadURL  https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @description  Add products from ah.nl, jumbo.com, dirk.nl, plus.nl and hema.nl to one watchlist. Checks your watchlist in the background while you browse and pushes deals to your phone (ntfy).
@@ -10,7 +10,10 @@
 // @match        https://www.dirk.nl/*
 // @match        https://www.plus.nl/*
 // @match        https://www.hema.nl/*
-// @match        *://*/*
+// @match        https://tweakers.net/*
+// @match        https://*.tweakers.net/*
+// @match        https://feedly.com/*
+// @match        https://*.feedly.com/*
 // @connect      www.ah.nl
 // @connect      www.jumbo.com
 // @connect      www.dirk.nl
@@ -509,6 +512,12 @@
       item.history.push({ at, price: p.price, originalPrice: item.originalPrice, promo });
       if (item.history.length > HISTORY_MAX) item.history.splice(0, item.history.length - HISTORY_MAX);
     }
+    // Keep one year of price history (so "beste eerdere deal" and "laagste" cover the last year).
+    const yearAgo = new Date(Date.now() - 365 * 86400000).toISOString();
+    if (item.history.length && item.history[0].at < yearAgo) {
+      item.history = item.history.filter((h) => h.at >= yearAgo);
+      item.lowestPrice = Math.min(p.price, ...item.history.map((h) => h.price));
+    }
     item.lowestPrice = item.lowestPrice == null ? p.price : Math.min(item.lowestPrice, p.price);
     return true;
   }
@@ -549,8 +558,9 @@
     const h = it.history || [];
     const curPromo = it.promo?.label || null;
     let best = null;
+    const yearAgo = new Date(Date.now() - 365 * 86400000).toISOString();
     h.forEach((e, i) => {
-      if (!e.promo) return;
+      if (!e.promo || e.at < yearAgo) return;
       if (i === h.length - 1 && e.promo === curPromo) return; // the current promotion is not "earlier"
       const d = promoDiscount(e.promo, e.price, e.originalPrice);
       // "1+1 gratis" doesn't change the shelf price; "voor 3.99" / "30% korting" already lowered it.
