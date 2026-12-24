@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Supermarket Deal Watchlist (AH, Jumbo, Dirk, PLUS, HEMA)
 // @namespace    deals.watchlist
-// @version      0.10.0
+// @version      0.11.0
 // @updateURL    https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @downloadURL  https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @description  Add products from ah.nl, jumbo.com, dirk.nl, plus.nl and hema.nl to one watchlist. Checks your watchlist in the background while you browse and pushes deals to your phone (ntfy).
@@ -32,7 +32,7 @@
 // ==/UserScript==
 
 /*
- * Storage (Tampermonkey GM storage, shared across all four sites):
+ * Storage (Tampermonkey GM storage, shared across all five sites):
  *   "watchlist.v1" = { version: 1, items: { "<store>:<productId>": Item } }
  *   Item = {
  *     key, store, productId, name, url, image, unit,
@@ -40,7 +40,10 @@
  *     targetPrice,             // optional: alert when price <= this
  *     lowestPrice,             // lowest price ever observed
  *     history: [{ at, price, originalPrice, promo }],   // only appended on change
- *     addedAt, lastSeenAt, lastCheckedAt, lastError, lastAlertKey
+ *     upcoming: { label, validity, price } | null,      // announced promotion that has not started yet
+ *     addedAt, lastSeenAt, lastCheckedAt, lastError,
+ *     lastAlertKey,            // deal that was pushed to the phone
+ *     shownAlertKey            // deal that was shown as a browser notification
  *   }
  *   "settings.v1" = { autoCheck, autoCheckHours, notify, lastAutoCheck }
  *   "github.v1"   = { repo, token, path, lastJson, lastSyncAt, lastError }  (optional sync of watchlist.json)
@@ -54,12 +57,11 @@
   const LIST_KEY = 'watchlist.v1';
   const SETTINGS_KEY = 'settings.v1';
   const LOCK_KEY = 'checkLock';
+  const ALERT_LOCK_KEY = 'alertLock';
   const GH_KEY = 'github.v1';
   const GH_DEFAULT = { repo: 'bservet/deal-checker', path: 'watchlist.json', token: '', lastJson: null, lastSyncAt: null, lastError: null };
   const HISTORY_MAX = 200;
   const DEFAULT_SETTINGS = { autoCheck: true, autoCheckHours: 6, notify: true, lastAutoCheck: null, ntfyTopic: '' };
-  // Shops that block automated checkers: these are checked here, in your own browser, and their deals pushed to ntfy.
-  // All other shops are checked by the daily checker on your PC, which does its own ntfy pushes.
   // Shops the script checks itself, in the background, from any site (PLUS only while you're on plus.nl).
   const BROWSER_STORES = new Set(['ah', 'jumbo', 'dirk', 'hema', 'plus']);
 
@@ -69,6 +71,8 @@
   const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
   const nowIso = () => new Date().toISOString();
   const esc = (s) => String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+  // Today's date on this computer (not UTC, which is still yesterday just after midnight).
+  const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
   const euro = (n) => (n == null ? '–' : '€' + Number(n).toFixed(2).replace('.', ','));
 
   // Visible text of an element, text nodes joined by spaces (works on parsed docs too).
@@ -96,7 +100,45 @@
     return m ? parseFloat(m[1] + '.' + m[2]) : null;
   }
 
+  // Prices in page data are plain numbers, sometimes as text: "5", "2.5", "3.99".
+  const parseNumber = (v) => (/^\s*\d+([.,]\d{1,2})?\s*$/.test(String(v ?? '')) ? parseFloat(String(v).replace(',', '.')) : parsePrice(v));
+
+  // Start and end date (YYYY-MM-DD, or null when unknown) of a promotion, from what the shop shows:
+  // "2026-12-21 t/m 2026-12-27", "Geldig van wo 23 dec t/m di 29 dec", "t/m 29 december".
+  const MONTHS = ['jan', 'feb', 'mrt', 'apr', 'mei', 'jun', 'jul', 'aug', 'sep', 'okt', 'nov', 'dec'];
+  function promoDates(validity) {
+    const s = String(validity || '').toLowerCase().replace(/maart/g, 'mrt');
+    const [left, right] = s.includes('t/m') ? s.split('t/m') : [s, ''];
+    const read = (part) => {
+      const iso = part.match(/\d{4}-\d{2}-\d{2}/);
+      if (iso) return { iso: iso[0] };
+      const m = part.match(new RegExp(`(\\d{1,2})(?:\\s+(${MONTHS.join('|')})[a-z]*\\.?(?:\\s+(\\d{4}))?)?(?!\\d)`));
+      return m ? { day: +m[1], month: m[2] ? MONTHS.indexOf(m[2]) : null, year: m[3] ? +m[3] : null } : null;
+    };
+    // Without a year, take the one that puts the date closest to `near`.
+    const toIso = (d, near) => {
+      if (!d) return null;
+      if (d.iso) return d.iso;
+      if (d.month == null) return null;
+      const at = (y) => Date.UTC(y, d.month, d.day);
+      const y0 = new Date(near).getUTCFullYear();
+      const year = d.year ?? [y0 - 1, y0, y0 + 1].sort((a, b) => Math.abs(at(a) - near) - Math.abs(at(b) - near))[0];
+      return new Date(at(year)).toISOString().slice(0, 10);
+    };
+    const to = read(right), from = read(left);
+    if (from && !from.iso && from.month == null && to) from.month = to.month ?? null; // "23 t/m 29 december"
+    const end = toIso(to, Date.now());
+    const start = toIso(from, end ? Date.parse(end) : Date.now());
+    return { start, end };
+  }
+
   // <deal-rules> (copied verbatim into the cloud checker's deal-rules.js)
+  // "2 voor 3.99", "2 voor €5", "3 stuks voor 5 euro" -> how many for how much
+  function bundle(label) {
+    const m = String(label || '').toLowerCase().match(/(\d+)\s*(?:stuks\s*)?voor\s*€?\s*(\d+)(?:[.,](\d{2}))?(?!\d)/);
+    return m && +m[1] > 0 ? { count: +m[1], total: +(m[2] + '.' + (m[3] || '00')) } : null;
+  }
+
   // Estimated discount (0..1) of a promotion, from its label and prices. null = unknown.
   function promoDiscount(label, price, originalPrice) {
     const l = String(label || '').toLowerCase().replace(/\s+/g, ' ');
@@ -104,17 +146,32 @@
     if ((m = l.match(/(\d+)\s*\+\s*(\d+)\s*gratis/))) return +m[2] / (+m[1] + +m[2]);           // 1+1 gratis = 0.5, 2+1 = 0.33
     if ((m = l.match(/(\d+)e\s*(?:artikel\s*)?gratis/))) return 1 / +m[1];                     // 3e gratis = 0.33
     if ((m = l.match(/(\d+)e\s*(?:artikel\s*)?halve\s*prijs/))) return 0.5 / +m[1];            // 2e halve prijs = 0.25
-    if ((m = l.match(/(\d+)\s*%\s*korting/))) return +m[1] / 100;                               // 30% korting
+    if ((m = l.match(/(\d+)\s*%\s*(?:volume\s*)?(?:korting|voordeel)/))) return +m[1] / 100;     // 30% korting
+    if ((m = l.match(/(\d+)\s*halen\D{0,3}(\d+)\s*betalen/)) && +m[1] > +m[2]) return 1 - m[2] / m[1]; // 3 halen 2 betalen
+    if ((m = l.match(/(\d+)\s*voor\s*(\d+)(?![\d.,]|\s*euro)/)) && +m[1] > +m[2]) return 1 - m[2] / m[1]; // 3 voor 2
     const regular = originalPrice ?? price;
-    if ((m = l.match(/(\d+)\s*(?:stuks\s*)?voor\s*€?\s*(\d+)[.,](\d{2})/)) && regular) {        // 2 voor 3.99
-      const total = +(m[2] + '.' + m[3]);
+    const b = bundle(l);
+    if (b && regular) {
+      const { count, total } = b;
       // PLUS shows the bundle price itself as "price"; then originalPrice is the bundle's regular price.
-      const regularTotal = originalPrice && price && Math.abs(price - total) < 0.005 ? originalPrice : +m[1] * regular;
+      const regularTotal = originalPrice && price && Math.abs(price - total) < 0.005 ? originalPrice : count * regular;
       const d = 1 - total / regularTotal;
       if (d > 0 && d < 1) return d;
     }
     if (originalPrice && price && originalPrice > price) return 1 - price / originalPrice;      // was/now price
     return null;
+  }
+
+  // What one item really costs under a promotion.
+  function pricePerItem(label, price, originalPrice) {
+    if (price == null) return null;
+    const d = promoDiscount(label, price, originalPrice);
+    // "1+1 gratis" doesn't change the shelf price; "voor 3.99" / "30% korting" already lowered it.
+    if (d != null && /gratis|halve prijs|betalen/i.test(label)) return price * (1 - d);
+    const b = bundle(label);
+    if (!b) return price;
+    if (/voor\s*\d+(?![\d.,]|\s*euro)/i.test(label) && b.count > b.total) return price * (1 - d); // 3 voor 2
+    return b.total / b.count;
   }
 
   // What a product is watched for. Default "any": every promotion counts.
@@ -208,7 +265,7 @@
           name: textOf($('h1', doc)) || ld?.name,
           image: (typeof ld?.image === 'string' ? ld.image : null) || ogImage(doc),
           unit: textOf($('[data-testid="pdp-hero-product-tag"]', doc)) || ld?.weight?.value || null,
-          price: parsePrice(offer.price) ?? parsePrice(textOf(priceBox)),
+          price: parseNumber(offer.price) ?? parsePrice(textOf(priceBox)),
           originalPrice: orig,
           promoLabel: promo || null,
           promoValidity: promo && offer.validFrom ? `${offer.validFrom} t/m ${offer.priceValidUntil || '?'}` : null,
@@ -258,7 +315,7 @@
           name: textOf($('h1[data-testid="product-title"]', doc) || $('h1', doc)) || ld?.name,
           image: (typeof ld?.image === 'string' ? ld.image : null) || ogImage(doc),
           unit: null,
-          price: (box && this.price(box)) ?? parsePrice(ld?.offers?.lowPrice ?? ld?.offers?.price),
+          price: (box && this.price(box)) ?? parseNumber(ld?.offers?.lowPrice ?? ld?.offers?.price),
           originalPrice: box ? parsePrice(textOf($('.promo-price .screenreader-only', box))) : null,
           promoLabel: promo || null,
           promoValidity: promo ? validity : null,
@@ -351,8 +408,8 @@
           name: textOf($('h1', doc)) || ld?.name,
           image: ld?.image || ogImage(doc),
           unit: ld?.weight?.value ? `Per ${ld.weight.value}` : null,
-          price: parsePrice(cur?.price) ?? (int ? parseFloat(`${int}.${dec || '00'}`) : null),
-          originalPrice: parsePrice(strike?.price) ?? parsePrice(textOf($('.product-header-price-previous', doc))),
+          price: parseNumber(cur?.price) ?? (int ? parseFloat(`${int}.${dec || '00'}`) : null),
+          originalPrice: parseNumber(strike?.price) ?? parsePrice(textOf($('.product-header-price-previous', doc))),
           promoLabel: promo || null,
           promoValidity: promo && cur?.validFrom ? `${cur.validFrom} t/m ${cur.validThrough || '?'}` : null,
         };
@@ -369,7 +426,9 @@
       isProductPage: (u) => /-[0-9a-z]{5,}\.html$/i.test(u.pathname) && !!jsonLdAny(document, /Product/),
       idFromUrl: (url) => (String(url).match(/-([0-9a-z]{5,})\.html(?:[?#]|$)/i) || [])[1]?.toUpperCase() || null,
       cardSelector: 'div[data-productid]', // other elements (img, price, size options) carry the attribute too
-      isPromoText: (t) => /gratis|korting|halve prijs|\d\s*voor\s*€?\s*\d|%|\d\s*\+\s*\d/i.test(t) && t.length < 40,
+      // Not every "gratis" or "%" is a promotion: "gratis verzending", "100% katoen".
+      isPromoText: (t) => t.length < 40 && /gratis|korting|halve prijs|\d\s*voor\s*€?\s*\d|^-?\s*\d+\s*%$|\d\s*\+\s*\d/i.test(t)
+        && !/verzend|bezorg|retour|lever|ophalen/i.test(t),
       parseCard(c) {
         const a = $$('a[href*=".html"]', c).find((x) => !/wishlist/.test(x.href));
         if (!a) return null;
@@ -385,7 +444,7 @@
           name: clean(gtm.name) || textOf($('p', c)) || $('img[alt]', c)?.alt || null,
           image: $('img', c)?.currentSrc || $('img', c)?.src || null,
           unit: null,
-          price: parsePrice(gtm.price) ?? srPrice ?? (int ? parseFloat(`${int.replace(/\D/g, '')}.${dec || '00'}`) : null),
+          price: parseNumber(gtm.price) ?? srPrice ?? (int ? parseFloat(`${int.replace(/\D/g, '')}.${dec || '00'}`) : null),
           originalPrice: null,
           promoLabel: clean(gtm.promoLabel) || labels[0] || null,
           promoValidity: null,
@@ -394,7 +453,7 @@
       parseProductPage(doc, url) {
         const ld = jsonLdAny(doc, /Product/) || {};
         const offers = [].concat(ld.offers || [], ...(ld.hasVariant || []).map((v) => v.offers || []));
-        const prices = offers.map((o) => parsePrice(o.price ?? o.lowPrice)).filter((v) => v != null);
+        const prices = offers.map((o) => parseNumber(o.price ?? o.lowPrice)).filter((v) => v != null);
         // Promotion label sits just above the title; dates come from the page's embedded data.
         const h1 = $('h1', doc);
         let label = null;
@@ -405,9 +464,9 @@
         const raw = $$('script:not([src])', doc).map((s) => s.textContent).join('\n').replace(/\\+"/g, '"');
         // In-store-only products (fresh food) have no price in JSON-LD; take the first price valid today from the page data.
         if (!prices.length) {
-          const today = new Date().toISOString().slice(0, 10);
+          const day = today();
           for (const pm of raw.matchAll(/"toIncludingVat":([0-9.]+),"validFrom":"([0-9-]{10})[^"]*","validTo":"([0-9-]{10})/g)) {
-            if (pm[2] <= today && today <= pm[3]) { prices.push(parseFloat(pm[1])); break; }
+            if (pm[2] <= day && day <= pm[3]) { prices.push(parseFloat(pm[1])); break; }
           }
         }
         const m = label && raw.match(new RegExp('"validFrom":"([0-9-]{10})[^"]*","validTo":"([0-9-]{10})[^"]*"(?:(?!"validFrom")[\\s\\S]){0,400}?"actionSigning":"' + label.replace(/[.*+?^${}()|[\]\\]/g, '\\$&') + '"'));
@@ -457,68 +516,83 @@
   const saveSettings = (s) => GM_setValue(SETTINGS_KEY, s);
   const keyOf = (p) => `${p.store}:${p.productId}`;
 
-  const upcomingStart = (it) => (String(it.upcoming?.validity || '').match(/^(\d{4}-\d{2}-\d{2})/) || [])[1] || null;
-  const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
-  // An upcoming promotion whose start date has come: treat it as the current promotion until the next check.
-  function activateStarted(list) {
+  function addHistory(item, at) {
+    item.history = item.history || [];
+    const promo = item.promo ? item.promo.label : null;
+    const last = item.history[item.history.length - 1];
+    if (!last || last.price !== item.price || last.promo !== promo) {
+      item.history.push({ at, price: item.price, originalPrice: item.originalPrice ?? null, promo });
+      if (item.history.length > HISTORY_MAX) item.history.splice(0, item.history.length - HISTORY_MAX);
+    }
+    // Keep one year of price history (so "beste eerdere deal" and "laagste" cover the last year).
+    const yearAgo = new Date(Date.now() - 365 * 86400000).toISOString();
+    if (item.history[0].at < yearAgo) {
+      item.history = item.history.filter((h) => h.at >= yearAgo);
+      item.lowestPrice = Math.min(item.price, ...item.history.map((h) => h.price));
+    }
+    item.lowestPrice = item.lowestPrice == null ? item.price : Math.min(item.lowestPrice, item.price);
+  }
+
+  // Promotions start and end on their own dates, also when the shop can't be checked that day:
+  // one that has ended is no longer a deal, and an upcoming one becomes current on its start date.
+  function applyPromoDates(list) {
     let changed = false;
+    const day = today();
     for (const it of Object.values(list.items)) {
-      const start = upcomingStart(it);
-      if (!it.upcoming || !start || start > today()) continue;
+      const end = it.promo && promoDates(it.promo.validity).end;
+      if (end && end < day) {
+        if (it.originalPrice != null) it.price = it.originalPrice;
+        it.originalPrice = null;
+        it.promo = null;
+        if (it.price != null) addHistory(it, nowIso());
+        changed = true;
+      }
       const u = it.upcoming;
+      const dates = u && promoDates(u.validity);
+      if (!u || !dates.start || dates.start > day) continue;
+      it.upcoming = null;
+      changed = true;
+      if (dates.end && dates.end < day) continue; // came and went while the browser was closed
       if (u.price != null && it.price != null && u.price < it.price) it.originalPrice = it.price;
       if (u.price != null) it.price = u.price;
       it.promo = { label: u.label, validity: u.validity };
-      it.upcoming = null;
-      it.history = it.history || [];
-      it.history.push({ at: nowIso(), price: it.price, originalPrice: it.originalPrice ?? null, promo: u.label });
-      it.lowestPrice = it.lowestPrice == null ? it.price : Math.min(it.lowestPrice, it.price);
-      changed = true;
+      if (it.price != null) addHistory(it, nowIso());
     }
     return changed;
   }
 
+  // AH tiles show next week's Bonus without saying so; only the product page has the dates.
+  const needsPage = (item, p) => !!(p.fromTile && p.store === 'ah' && p.promoLabel
+    && !(item?.promo?.validity && item.promo.label === p.promoLabel) && item?.upcoming?.label !== p.promoLabel);
+
+  // p.fromTile: read from a product tile, which has no promotion dates and sometimes a shorter label.
   function recordObservation(item, p) {
     if (!p || p.price == null) return false;
+    const at = nowIso(), day = today();
+    p = { ...p };
     // A struck-through higher price without a label is still a discount.
     if (!p.promoLabel && p.originalPrice != null && p.originalPrice > p.price) p.promoLabel = 'Korting';
-    const at = nowIso();
     for (const f of ['name', 'image', 'unit', 'url']) if (p[f]) item[f] = p[f];
-    // A promotion that starts later (AH shows next week's Bonus): keep today's price, remember the promo as upcoming.
-    let start = (String(p.promoValidity || '').match(/^(\d{4}-\d{2}-\d{2})/) || [])[1];
-    // AH tiles show next week's Bonus too, without dates: recognise it from the product page seen earlier.
-    if (!start && p.promoLabel && item.upcoming && p.promoLabel === item.upcoming.label) {
-      start = upcomingStart(item);
-      if (start > at.slice(0, 10)) p = Object.assign({}, p, { promoValidity: item.upcoming.validity });
-    }
-    if (p.promoLabel && start && start > at.slice(0, 10)) {
-      item.upcoming = { label: p.promoLabel, validity: p.promoValidity, price: p.price };
-      // Older versions stored this upcoming promo as if it were current: drop those entries.
-      if (item.history) {
-        item.history = item.history.filter((h) => !(h.promo === p.promoLabel && h.price === p.price));
-        item.lowestPrice = item.history.length ? Math.min(...item.history.map((h) => h.price)) : null;
+    if (p.fromTile && p.promoLabel && !p.promoValidity) {
+      if (item.upcoming && item.upcoming.label === p.promoLabel) p.promoValidity = item.upcoming.validity;
+      else if (item.promo?.validity && (item.promo.label === p.promoLabel || item.price === p.price)) {
+        p.promoLabel = item.promo.label;
+        p.promoValidity = item.promo.validity;
       }
-      p = Object.assign({}, p, { price: p.originalPrice ?? p.price, originalPrice: null, promoLabel: null, promoValidity: null });
+    }
+    const { start } = promoDates(p.promoValidity);
+    // A promotion that starts later (AH shows next week's Bonus): keep today's price, remember the promo as upcoming.
+    if (p.promoLabel && start && start > day) {
+      item.upcoming = { label: p.promoLabel, validity: p.promoValidity, price: p.price };
+      Object.assign(p, { price: p.originalPrice ?? p.price, originalPrice: null, promoLabel: null, promoValidity: null });
     } else item.upcoming = null;
     item.price = p.price;
     item.originalPrice = p.originalPrice ?? null;
     item.promo = p.promoLabel ? { label: p.promoLabel, validity: p.promoValidity || null } : null;
     item.lastSeenAt = at;
+    if (!p.fromTile) item.lastCheckedAt = at;
     item.lastError = null;
-    item.history = item.history || [];
-    const last = item.history[item.history.length - 1];
-    const promo = item.promo ? item.promo.label : null;
-    if (!last || last.price !== p.price || last.promo !== promo) {
-      item.history.push({ at, price: p.price, originalPrice: item.originalPrice, promo });
-      if (item.history.length > HISTORY_MAX) item.history.splice(0, item.history.length - HISTORY_MAX);
-    }
-    // Keep one year of price history (so "beste eerdere deal" and "laagste" cover the last year).
-    const yearAgo = new Date(Date.now() - 365 * 86400000).toISOString();
-    if (item.history.length && item.history[0].at < yearAgo) {
-      item.history = item.history.filter((h) => h.at >= yearAgo);
-      item.lowestPrice = Math.min(p.price, ...item.history.map((h) => h.price));
-    }
-    item.lowestPrice = item.lowestPrice == null ? p.price : Math.min(item.lowestPrice, p.price);
+    addHistory(item, at);
     return true;
   }
 
@@ -530,25 +604,38 @@
       key, store: p.store, productId: p.productId, targetPrice: null, history: [], addedAt: nowIso(),
     };
     for (const f of ['name', 'image', 'unit', 'url']) if (p[f]) item[f] = p[f];
-    recordObservation(item, p);
+    const unsure = needsPage(item, p);
+    // Until the product page confirms the dates, note only the normal price.
+    recordObservation(item, unsure ? { ...p, price: p.originalPrice ?? p.price, originalPrice: null, promoLabel: null } : p);
     list.items[key] = item;
     const g = loadGh();
     if (g.deleted && g.deleted[key]) { delete g.deleted[key]; saveGh(g); }
     saveList(list);
     toast(`Toegevoegd: ${item.name || key}`);
-    scheduleNotify();
+    if (unsure) readPageSoon(key); else scheduleNotify();
     setTimeout(() => openAndFocus(key), 0); // after the button refresh, which re-renders the panel
   }
 
   function removeKey(key) {
     const list = loadList();
-    const name = list.items[key]?.name;
+    const item = list.items[key];
+    if (!item) return;
     delete list.items[key];
     const g = loadGh();
     g.deleted = Object.assign({}, g.deleted, { [key]: nowIso() }); // so a GitHub merge doesn't bring it back
     saveGh(g);
     saveList(list);
-    toast(`Verwijderd: ${name || key}`);
+    toast(`Verwijderd: ${item.name || key}`, false, { label: 'Ongedaan maken', run: () => restoreItem(item) });
+  }
+
+  function restoreItem(item) {
+    const list = loadList();
+    if (!list.items[item.key]) list.items[item.key] = item;
+    const g = loadGh();
+    if (g.deleted) { delete g.deleted[item.key]; saveGh(g); }
+    saveList(list);
+    refreshButtons();
+    toast(`Teruggezet: ${item.name || item.key}`);
   }
 
   const isDeal = (it) => !!dealReason(it);
@@ -562,9 +649,7 @@
     h.forEach((e, i) => {
       if (!e.promo || e.at < yearAgo) return;
       if (i === h.length - 1 && e.promo === curPromo) return; // the current promotion is not "earlier"
-      const d = promoDiscount(e.promo, e.price, e.originalPrice);
-      // "1+1 gratis" doesn't change the shelf price; "voor 3.99" / "30% korting" already lowered it.
-      const unit = d != null && /gratis|halve prijs/i.test(e.promo) ? e.price * (1 - d) : e.price;
+      const unit = pricePerItem(e.promo, e.price, e.originalPrice);
       if (!best || unit < best.unit) best = { ...e, unit };
     });
     return best;
@@ -580,7 +665,7 @@
     .dw-btn.dw-on { background: #ffcc00; border-color: #d9a400; color: #000; }
     .dw-btn.dw-pdp { position: relative; top: 0; left: 0; display: inline-block; width: auto; height: auto;
       border-radius: 18px; padding: 6px 14px; margin: 8px 0; font: 600 14px/20px system-ui, sans-serif; }
-    #dw-fab { position: fixed; right: 18px; bottom: 18px; z-index: 2147483000; background: #1d1d1f; color: #fff;
+    #dw-fab { border: 0; position: fixed; right: 18px; bottom: 18px; z-index: 2147483000; background: #1d1d1f; color: #fff;
       border-radius: 24px; padding: 10px 16px; font: 600 14px system-ui, sans-serif; cursor: pointer; box-shadow: 0 2px 10px rgba(0,0,0,.3); }
     #dw-fab b { background: #ffcc00; color: #000; border-radius: 10px; padding: 1px 7px; margin-left: 6px; }
     #dw-panel { position: fixed; right: 18px; bottom: 70px; z-index: 2147483001; width: min(560px, calc(100vw - 36px));
@@ -598,27 +683,39 @@
     #dw-panel .dw-deal { background: #fff8d6; }
     #dw-panel .dw-new { outline: 2px solid #ffcc00; outline-offset: -2px; border-radius: 6px; animation: dw-pulse 1.2s ease-out 2; }
     @keyframes dw-pulse { 0% { background: #fff3b0; } 100% { background: transparent; } }
-    #dw-panel .dw-meta { color: #777; font-size: 11px; }
+    #dw-panel .dw-meta { color: #595959; font-size: 11px; }
     #dw-panel .dw-price { text-align: right; white-space: nowrap; }
     #dw-panel .dw-price s { color: #999; margin-right: 4px; }
     #dw-panel .dw-price input { width: 58px; font: inherit; padding: 1px 3px; margin-top: 3px; }
     #dw-panel .dw-watch { font: inherit; font-size: 11px; margin-top: 3px; max-width: 150px; }
-    #dw-panel footer { padding: 6px 12px; border-top: 1px solid #eee; color: #777; font-size: 11px; }
+    #dw-panel footer { padding: 6px 12px; border-top: 1px solid #eee; color: #595959; font-size: 11px; }
     #dw-toast { position: fixed; left: 50%; bottom: 24px; transform: translateX(-50%); z-index: 2147483002; background: #1d1d1f;
       color: #fff; padding: 8px 14px; border-radius: 8px; font: 13px system-ui, sans-serif; opacity: 0; transition: opacity .2s; pointer-events: none; }
+    #dw-toast.dw-action.dw-show { pointer-events: auto; }
+    #dw-toast .dw-undo { all: unset; margin-left: 12px; color: #ffcc00; font-weight: 600; cursor: pointer; }
+    #dw-toast .dw-undo:focus-visible { outline: 2px solid #ffcc00; outline-offset: 2px; }
     #dw-toast.dw-show { opacity: 1; } #dw-toast.dw-err { background: #b00020; }
   `);
 
   let toastTimer;
-  function toast(msg, err) {
+  function toast(msg, err, action) {
     if (BACKGROUND) { if (err) console.warn('[deal-watchlist]', msg); return; }
     let t = $('#dw-toast');
     if (!t) { t = document.createElement('div'); t.id = 'dw-toast'; document.body.appendChild(t); }
     t.textContent = msg;
+    if (action) {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'dw-undo';
+      b.textContent = action.label;
+      b.addEventListener('click', () => { t.classList.remove('dw-show'); action.run(); });
+      t.appendChild(b);
+    }
+    t.classList.toggle('dw-action', !!action);
     t.classList.toggle('dw-err', !!err);
     t.classList.add('dw-show');
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => t.classList.remove('dw-show'), 2500);
+    toastTimer = setTimeout(() => t.classList.remove('dw-show'), action ? 8000 : 2500);
   }
 
   // ---------- buttons on cards and product pages ----------
@@ -631,7 +728,8 @@
     ['pointerdown', 'mousedown', 'mouseup', 'touchstart'].forEach((ev) => b.addEventListener(ev, (e) => e.stopPropagation(), true));
     b.addEventListener('click', (e) => {
       swallow(e);
-      const p = getProduct();
+      let p = null;
+      try { p = getProduct(); } catch (err) { /* reported below */ }
       if (!p || !p.productId) return toast('Kon dit product niet lezen (selector verouderd?)', true);
       const key = keyOf(p);
       if (loadList().items[key]) removeKey(key); else addProduct(p);
@@ -662,7 +760,31 @@
     const list = loadList();
     if (!list.items[key]) return;
     seenThisPage.add(key);
+    if (needsPage(list.items[key], p)) return readPageSoon(key);
     if (recordObservation(list.items[key], p)) { saveList(list); scheduleNotify(); }
+  }
+
+  // Read the product page of a product you just saw on a tile, for the dates of its promotion.
+  const pageQueue = new Set();
+  let readingPages = false;
+  async function readPageSoon(key) {
+    const last = loadList().items[key]?.lastCheckedAt;
+    if (last && Date.now() - new Date(last).getTime() < 30 * 60 * 1000) return;
+    pageQueue.add(key);
+    if (readingPages) return;
+    readingPages = true;
+    try {
+      for (const k of pageQueue) {
+        await sleep(2000 + Math.random() * 2000);
+        const it = loadList().items[k];
+        pageQueue.delete(k);
+        if (!it) continue;
+        let p = null;
+        try { p = await fetchProduct(it); } catch (e) { continue; } // the next background check tries again
+        const list = loadList();
+        if (list.items[k] && recordObservation(list.items[k], p)) { saveList(list); scheduleNotify(); refreshButtons(); }
+      }
+    } finally { readingPages = false; }
   }
 
   function scan() {
@@ -673,12 +795,12 @@
       try { p = SITE.parseCard(card); } catch (e) { continue; }
       if (!p || !p.productId) continue;
       card.classList.add('dw-host');
-      const b = makeButton(() => { try { return SITE.parseCard(card); } catch (e) { return null; } }, false);
+      const b = makeButton(() => { const q = SITE.parseCard(card); return q && { ...q, fromTile: true }; }, false);
       b.dataset.key = keyOf(p);
       if (SITE.btnPos) b.style.cssText = SITE.btnPos;
       card.appendChild(b);
       paintButton(b);
-      observePassively(p);
+      observePassively({ ...p, fromTile: true });
     }
     // product detail page
     const u = new URL(location.href);
@@ -712,7 +834,8 @@
   function updateFab() {
     let fab = $('#dw-fab');
     if (!fab) {
-      fab = document.createElement('div');
+      fab = document.createElement('button');
+      fab.type = 'button';
       fab.id = 'dw-fab';
       fab.addEventListener('click', togglePanel);
       document.body.appendChild(fab);
@@ -730,7 +853,7 @@
 
   // After adding a product: open the panel, scroll to it and put the cursor on its "watch for" choice.
   function openAndFocus(key) {
-    renderPanel();
+    renderPanel(true);
     const row = $$('#dw-panel .dw-row').find((r) => r.dataset.row === key);
     if (!row) return;
     row.classList.add('dw-new');
@@ -739,15 +862,39 @@
     if (sel) sel.focus();
   }
 
-  function renderPanel() {
+  // "2026-12-21 t/m 2026-12-27" -> "21 dec t/m 27 dec"
+  function showDates(validity) {
+    const { start, end } = promoDates(validity);
+    const f = (d) => `${+d.slice(8)} ${MONTHS[+d.slice(5, 7) - 1]}`;
+    if (!end) return start ? `vanaf ${f(start)}` : validity || '';
+    return `${start ? f(start) + ' ' : ''}t/m ${f(end)}`;
+  }
+  function showTime(iso) {
+    if (!iso) return '–';
+    const d = new Date(iso);
+    const days = Math.round((new Date().setHours(0, 0, 0, 0) - new Date(iso).setHours(0, 0, 0, 0)) / 86400000);
+    const time = d.toLocaleTimeString('nl-NL', { hour: '2-digit', minute: '2-digit' });
+    return days === 0 ? `vandaag ${time}` : days === 1 ? `gisteren ${time}` : `${d.getDate()} ${MONTHS[d.getMonth()]} ${time}`;
+  }
+
+  // Redrawing replaces every field. So while you are typing a price or have a dropdown open, updates from
+  // other tabs wait until you leave the field; force = the redraw follows from your own change.
+  let renderWaiting = false;
+  const editing = (panel) => !!document.activeElement && panel.contains(document.activeElement) && /^(INPUT|SELECT)$/.test(document.activeElement.nodeName);
+  function renderPanel(force) {
     let panel = $('#dw-panel');
+    if (panel && !force && editing(panel)) { renderWaiting = true; return; }
+    renderWaiting = false;
     if (!panel) {
       panel = document.createElement('div');
       panel.id = 'dw-panel';
       document.body.appendChild(panel);
       panel.addEventListener('click', onPanelClick);
       panel.addEventListener('change', onPanelChange);
+      panel.addEventListener('focusout', () => setTimeout(() => { if (renderWaiting && $('#dw-panel')) renderPanel(); }));
     }
+    const scrollTop = $('.dw-body', panel)?.scrollTop || 0;
+    const focused = editing(panel) ? { ...document.activeElement.dataset } : null;
     const settings = loadSettings();
     const items = Object.values(loadList().items).sort((a, b) =>
       (isDeal(b) - isDeal(a)) || a.store.localeCompare(b.store) || String(a.name).localeCompare(String(b.name)));
@@ -759,15 +906,15 @@
           <span class="dw-store" style="background:${s.color};${it.store === 'jumbo' ? 'color:#000' : ''}">${esc(s.short)}</span>
           <a href="${/^https:\/\//.test(it.url || '') ? esc(it.url) : '#'}" target="_blank" rel="noopener">${esc(it.name || it.key)}</a>
           ${it.unit ? `<span class="dw-meta"> · ${esc(it.unit)}</span>` : ''}
-          ${it.promo ? `<div><span class="dw-promo" ${isDeal(it) ? '' : 'style="background:#999" title="Aanbieding, maar niet wat je zoekt"'}>${esc(it.promo.label)}</span> <span class="dw-meta">${esc(it.promo.validity || '')}</span></div>` : ''}
-          ${it.upcoming ? `<div><span class="dw-promo" style="background:#fff;color:#555;border:1px dashed #999" title="Deze aanbieding is nog niet begonnen. Je krijgt een melding als hij ingaat en past bij je keuze.">binnenkort: ${esc(it.upcoming.label)}${it.upcoming.price != null && it.upcoming.price !== it.price && !String(it.upcoming.label).includes(it.upcoming.price.toFixed(2)) && !String(it.upcoming.label).includes(it.upcoming.price.toFixed(2).replace('.', ',')) ? ` (wordt ${euro(it.upcoming.price)})` : ''}</span> <span class="dw-meta">${esc(it.upcoming.validity || '')}</span></div>` : ''}
+          ${it.promo ? `<div><span class="dw-promo" ${isDeal(it) ? '' : 'style="background:#999" title="Aanbieding, maar niet wat je zoekt"'}>${esc(it.promo.label)}</span> <span class="dw-meta">${(() => { const u = pricePerItem(it.promo.label, it.price, it.originalPrice); return u != null && Math.abs(u - it.price) > 0.005 ? `≈ ${euro(u)} per stuk · ` : ''; })()}${esc(showDates(it.promo.validity))}</span></div>` : ''}
+          ${it.upcoming ? `<div><span class="dw-promo" style="background:#fff;color:#555;border:1px dashed #999" title="Deze aanbieding is nog niet begonnen. Je krijgt een melding als hij ingaat en past bij je keuze.">binnenkort: ${esc(it.upcoming.label)}${it.upcoming.price != null && it.upcoming.price !== it.price && !String(it.upcoming.label).includes(it.upcoming.price.toFixed(2)) && !String(it.upcoming.label).includes(it.upcoming.price.toFixed(2).replace('.', ',')) ? ` (wordt ${euro(it.upcoming.price)})` : ''}</span> <span class="dw-meta">${esc(showDates(it.upcoming.validity))}</span></div>` : ''}
           <div class="dw-meta">${(() => { const b = bestPastDeal(it); return b ? `beste eerdere deal: ${esc(b.promo)}, ${euro(b.price)}${Math.abs(b.unit - b.price) > 0.005 ? ` (≈ ${euro(b.unit)} per stuk)` : ''} op ${new Date(b.at).toLocaleDateString('nl-NL')}` : 'beste eerdere deal: nog niet bekend'; })()}</div>
-          <div class="dw-meta">laagste ${euro(it.lowestPrice)} · prijs van ${it.lastSeenAt ? new Date(it.lastSeenAt).toLocaleString('nl-NL') : '–'}${it.lastError && (!it.lastSeenAt || it.lastCheckedAt > it.lastSeenAt) ? ` · <span style="color:#b00020">check ${it.lastCheckedAt ? new Date(it.lastCheckedAt).toLocaleString('nl-NL', { hour: '2-digit', minute: '2-digit' }) : ''} mislukt: ${esc(it.lastError)}</span>` : ''}</div>
+          <div class="dw-meta">laagste ${euro(it.lowestPrice)} · prijs van ${showTime(it.lastSeenAt)}${it.lastError && (!it.lastSeenAt || it.lastCheckedAt > it.lastSeenAt) ? ` · <span style="color:#b00020">check ${it.lastCheckedAt ? showTime(it.lastCheckedAt) : ''} mislukt: ${esc(it.lastError)}</span>` : ''}</div>
         </div>
         <div class="dw-price">
           ${it.originalPrice && it.originalPrice !== it.price ? `<s>${euro(it.originalPrice)}</s>` : ''}<b>${euro(it.price)}</b><br>
           <select class="dw-watch" data-watch="${esc(it.key)}" title="Waarvoor wil je een melding?">${Object.entries(WATCH_OPTIONS).map(([k, o]) => `<option value="${k}" ${(it.watchFor || 'any') === k ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}</select><br>
-          <label class="dw-meta" title="Melding als de prijs op of onder dit bedrag komt (werkt naast de keuze hierboven)">doel <input type="number" step="0.01" min="0" data-target="${esc(it.key)}" value="${it.targetPrice ?? ''}"></label>
+          <label class="dw-meta" title="Melding als de prijs op of onder dit bedrag komt (werkt naast de keuze hierboven)">doel <input type="number" step="0.01" min="0" data-target="${esc(it.key)}" value="${esc(it.targetPrice ?? '')}"></label>
           <button data-remove="${esc(it.key)}" title="Verwijder">✕</button>
         </div>
       </div>`;
@@ -776,18 +923,32 @@
       <header>
         <h3>Watchlist (${items.length})</h3>
         <button data-act="check">Prijzen checken</button>
-        <button data-act="close">✕</button>
+        <button data-act="menu" title="Instellingen en meer">⚙</button>
+        <button data-act="close" title="Sluiten (Esc)">✕</button>
       </header>
       <div class="dw-body">${rows || '<p>Nog niets. Klik op ☆ bij een product om het te volgen.</p>'}</div>
-      <footer>Automatisch checken (in je browser): ${settings.autoCheck ? `aan, elke ${settings.autoCheckHours} uur` : 'uit'} · laatste check ${settings.lastAutoCheck ? new Date(settings.lastAutoCheck).toLocaleString('nl-NL') : 'nog niet'}<br>${ghStatus()} · script v${esc(typeof GM_info !== 'undefined' ? GM_info.script.version : '?')}</footer>`;
+      <footer>Automatisch checken: ${settings.autoCheck ? `aan, elke ${settings.autoCheckHours} uur` : 'uit'} · laatste check ${settings.lastAutoCheck ? showTime(settings.lastAutoCheck) : 'nog niet'}<br>${pushStatus(settings)}<br>${ghStatus()} · script v${esc(typeof GM_info !== 'undefined' ? GM_info.script.version : '?')}</footer>`;
+    $('.dw-body', panel).scrollTop = scrollTop;
+    if (focused) $$('input, select', panel).find((e) => (focused.watch ? e.dataset.watch === focused.watch : e.dataset.target === focused.target))?.focus({ preventScroll: true });
+  }
+
+  function pushStatus(settings) {
+    const red = (t) => `<span style="color:#b00020">${t}</span>`;
+    if (!settings.notify) return red('Meldingen: uit');
+    if (!settings.ntfyTopic) return red('Meldingen naar je telefoon: niet ingesteld (⚙ → ntfy instellen)');
+    if (settings.ntfyError) return red(`Meldingen naar je telefoon: laatste poging mislukt (${esc(settings.ntfyError)}), wordt opnieuw geprobeerd`);
+    return 'Meldingen naar je telefoon: aan';
   }
 
   function onPanelClick(e) {
     const t = e.target.closest('button');
     if (!t) return;
     if (t.dataset.remove) { removeKey(t.dataset.remove); refreshButtons(); return; }
-    ({ check: () => checkAll(false), json: exportJson, csv: exportCsv, import: importJson, close: togglePanel }[t.dataset.act] || (() => {}))();
+    ({ check: () => checkAll(), menu: openMenu, close: togglePanel }[t.dataset.act] || (() => {}))();
   }
+
+  // After the browser has finished moving the focus.
+  const redrawAfterChange = () => setTimeout(() => { if ($('#dw-panel')) renderPanel(true); updateFab(); });
 
   function onPanelChange(e) {
     const wkey = e.target.dataset.watch;
@@ -799,7 +960,7 @@
       saveList(list);
       toast(`Melding bij: ${WATCH_OPTIONS[e.target.value].label}`);
       scheduleNotify();
-      updateFab();
+      redrawAfterChange();
       return;
     }
     const key = e.target.dataset.target;
@@ -812,7 +973,7 @@
     saveList(list);
     toast('Doelprijs opgeslagen');
     scheduleNotify();
-    updateFab();
+    redrawAfterChange();
   }
 
 
@@ -831,9 +992,9 @@
 
   function ghStatus() {
     const g = loadGh();
-    if (!g.token) return 'GitHub-sync: niet gekoppeld (Tampermonkey-menu → GitHub koppelen)';
+    if (!g.token) return 'GitHub-sync: niet gekoppeld (⚙ → GitHub koppelen)';
     if (g.lastError) return `GitHub-sync: <span style="color:#b00020">${esc(g.lastError)}</span>`;
-    return `GitHub-sync: ${esc(g.repo)} · laatst ${g.lastSyncAt ? new Date(g.lastSyncAt).toLocaleString('nl-NL') : 'nog niet'}`;
+    return `GitHub-sync: ${esc(g.repo)} · laatst ${g.lastSyncAt ? showTime(g.lastSyncAt) : 'nog niet'}`;
   }
 
   function ghApi(method, url, token, body) {
@@ -939,48 +1100,6 @@
     if (token.trim()) { toast('GitHub gekoppeld, watchlist wordt gestuurd…'); syncNow(true); } else toast('GitHub-koppeling verwijderd');
   }
 
-  // ---------- export / import ----------
-  function download(name, text, type) {
-    const a = document.createElement('a');
-    a.href = URL.createObjectURL(new Blob([text], { type }));
-    a.download = name;
-    document.body.appendChild(a);
-    a.click();
-    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
-  }
-  const stamp = () => new Date().toISOString().slice(0, 10);
-  function exportJson() {
-    download(`watchlist-${stamp()}.json`, JSON.stringify(loadList(), null, 2), 'application/json');
-  }
-  function exportCsv() {
-    const cols = ['store', 'name', 'unit', 'price', 'originalPrice', 'promo', 'promoValidity', 'targetPrice', 'lowestPrice', 'url', 'addedAt', 'lastSeenAt'];
-    const q = (v) => `"${String(v ?? '').replace(/"/g, '""')}"`;
-    const lines = Object.values(loadList().items).map((it) => cols.map((c) =>
-      q(c === 'promo' ? it.promo?.label : c === 'promoValidity' ? it.promo?.validity : it[c])).join(';'));
-    download(`watchlist-${stamp()}.csv`, '﻿' + [cols.join(';'), ...lines].join('\r\n'), 'text/csv');
-  }
-  function importJson() {
-    const inp = document.createElement('input');
-    inp.type = 'file';
-    inp.accept = 'application/json,.json';
-    inp.onchange = async () => {
-      try {
-        const data = JSON.parse(await inp.files[0].text());
-        const incoming = data.items || {};
-        const list = loadList();
-        let added = 0;
-        for (const [k, it] of Object.entries(incoming)) {
-          if (!it || !it.store || !it.productId) continue;
-          if (!list.items[k]) { list.items[k] = it; added++; } else if (list.items[k].targetPrice == null && it.targetPrice != null) list.items[k].targetPrice = it.targetPrice;
-        }
-        saveList(list);
-        toast(`${added} producten geïmporteerd`);
-        refreshButtons();
-      } catch (e) { toast('Import mislukt: geen geldig JSON-bestand', true); }
-    };
-    inp.click();
-  }
-
   // ---------- price checks + alerts ----------
   function gmGet(url) {
     return new Promise((resolve, reject) => GM_xmlhttpRequest({
@@ -1010,6 +1129,7 @@
     });
   }
 
+  // Only used when the request came from another site; on ah.nl itself visiting AH is no solution.
   const AH_VISIT_NEEDED = 'AH vroeg om een beveiligingscheck; wordt gecheckt zodra je ah.nl opent';
   async function fetchProduct(it) {
     const a = ADAPTERS[it.store];
@@ -1019,7 +1139,7 @@
         ? await fetch(it.url, { credentials: 'include' }).then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.text(); })
         : await gmGet(it.url);
       const doc = new DOMParser().parseFromString(html, 'text/html');
-      if (it.store === 'ah' && html.length < 20000 && !doc.title) throw new Error(AH_VISIT_NEEDED);
+      if (it.store === 'ah' && html.length < 20000 && !doc.title) throw new Error(STORE === 'ah' ? 'AH vroeg om een beveiligingscheck; wordt later opnieuw geprobeerd' : AH_VISIT_NEEDED);
       const p = a.parseProductPage(doc, it.url);
       if (!p || p.price == null) {
         // Say what the shop sent instead, e.g. a block page or a "product not available" page.
@@ -1032,55 +1152,66 @@
     return undefined; // cannot check from this site
   }
 
+  // Products that can be read from this site and were not read in the last autoCheckHours.
+  // Per product, so a check that was cut off (you closed the tab) continues where it stopped.
+  const canCheckHere = (it) => BROWSER_STORES.has(it.store) && (ADAPTERS[it.store]?.fetchable || it.store === STORE);
+  function dueKeys() {
+    const maxAge = loadSettings().autoCheckHours * 3600 * 1000;
+    return Object.values(loadList().items).filter((it) => canCheckHere(it) && (
+      !it.lastCheckedAt || Date.now() - new Date(it.lastCheckedAt).getTime() > maxAge
+      || (STORE === 'ah' && it.store === 'ah' && it.lastError === AH_VISIT_NEEDED))).map((it) => it.key);
+  }
+
+  const LOCK_MS = 3 * 60 * 1000; // refreshed after every product, so an older lock belongs to a closed tab
   let checking = false;
-  async function checkAll(silent, ignoreLock, onlyStore) {
-    if (checking) return;
+  // silent: no messages on the page. all: also products that were read recently.
+  async function checkAll({ silent = false, all = true, ignoreLock = false } = {}) {
+    if (checking) { if (!silent) toast('Er loopt al een check'); return; }
     const lock = GM_getValue(LOCK_KEY, 0);
-    if (!ignoreLock && Date.now() - lock < 10 * 60 * 1000) { if (!silent) toast('Er loopt al een check in een ander tabblad'); return; }
+    if (!ignoreLock && Date.now() - lock < LOCK_MS) { if (!silent) toast('Er loopt al een check in een ander tabblad'); return; }
     checking = true;
     GM_setValue(LOCK_KEY, Date.now());
-    const keys = Object.keys(loadList().items).filter((k) => (!silent || BROWSER_STORES.has(loadList().items[k].store)) && (!onlyStore || loadList().items[k].store === onlyStore));
-    let ok = 0, fail = 0, skipped = 0;
-    const failedKeys = [];
+    const keys = all ? Object.keys(loadList().items) : dueKeys();
+    let ok = 0, skipped = 0, ahBlocked = null;
+    let failedKeys = [];
     // Spread requests per shop like a person clicking through (AH refuses quick series of page loads).
     const pause = (store) => sleep(store === 'ah' ? 6000 + Math.random() * 4000 : 1500 + Math.random() * 1000);
+    // Reads one product and stores the result. Returns true (read), false (failed) or null (nothing requested).
+    async function checkOne(key) {
+      const it = loadList().items[key];
+      if (!it) return null;
+      let p = null, err = it.store === 'ah' ? ahBlocked : null;
+      const requested = !err;
+      if (!err) {
+        try {
+          p = await fetchProduct(it);
+          if (p === undefined) { skipped++; return null; }
+        } catch (e) { err = e.message || String(e); }
+      }
+      // Once AH asks for a security check it does so for every product: stop asking for the others.
+      if (it.store === 'ah' && err && /beveiligingscheck/.test(err)) ahBlocked = err;
+      const list = loadList();
+      const cur = list.items[key];
+      if (cur) {
+        if (err) { cur.lastError = err; cur.lastCheckedAt = nowIso(); } else recordObservation(cur, p);
+        saveList(list);
+      }
+      GM_setValue(LOCK_KEY, Date.now());
+      if (err) failedKeys.push(key); else ok++;
+      if (requested) await pause(it.store);
+      return !err;
+    }
     try {
       for (const [i, key] of keys.entries()) {
         if (!silent) toast(`Checken ${i + 1}/${keys.length}…`);
-        const it = loadList().items[key];
-        if (!it) continue;
-        let p, err = null;
-        try {
-          p = await fetchProduct(it);
-          if (p === undefined) { skipped++; continue; }
-          if (!p || p.price == null) err = 'prijs niet gevonden';
-        } catch (e) { err = e.message || String(e); }
-        const list = loadList();
-        const cur = list.items[key];
-        if (!cur) continue;
-        cur.lastCheckedAt = nowIso();
-        if (err) { cur.lastError = err; fail++; failedKeys.push(key); } else { recordObservation(cur, p); ok++; }
-        saveList(list);
-        GM_setValue(LOCK_KEY, Date.now());
-        await pause(it.store);
+        await checkOne(key);
       }
       // Try failed products once more after a minute.
-      if (failedKeys.some((k) => loadList().items[k]?.lastError !== AH_VISIT_NEEDED)) {
+      const retry = failedKeys.filter((k) => !(ahBlocked && loadList().items[k]?.store === 'ah'));
+      if (retry.length) {
+        failedKeys = failedKeys.filter((k) => !retry.includes(k));
         await sleep(60000);
-        for (const key of failedKeys) {
-          const it = loadList().items[key];
-          if (!it) continue;
-          let p = null;
-          if (it.lastError === AH_VISIT_NEEDED) continue;
-          try { p = await fetchProduct(it); } catch (e) { /* keep first error */ }
-          GM_setValue(LOCK_KEY, Date.now());
-          if (p && p.price != null) {
-            const list = loadList();
-            const cur = list.items[key];
-            if (cur) { recordObservation(cur, p); cur.lastCheckedAt = nowIso(); saveList(list); fail--; ok++; }
-          }
-          await pause(it.store);
-        }
+        for (const key of retry) await checkOne(key);
       }
     } finally {
       GM_setValue(LOCK_KEY, 0);
@@ -1091,36 +1222,66 @@
     saveSettings(s);
     notifyDeals();
     refreshButtons();
+    const fail = failedKeys.length;
     if (!silent) toast(`Klaar: ${ok} bijgewerkt${fail ? `, ${fail} mislukt` : ''}${skipped ? `, ${skipped} PLUS-producten worden gecheckt als je op plus.nl bent` : ''}`, fail > 0);
   }
+  window.addEventListener('pagehide', () => { if (checking) GM_setValue(LOCK_KEY, 0); });
 
-  function notifyDeals() {
+  const postNtfy = (topic, { title, body, tags, click, priority }) => new Promise((resolve) => GM_xmlhttpRequest({
+    method: 'POST', timeout: 20000,
+    url: `https://ntfy.sh/${encodeURIComponent(topic)}?title=${encodeURIComponent(title)}`,
+    headers: { Tags: tags, ...(priority ? { Priority: priority } : {}), ...(click ? { Click: click } : {}) },
+    data: body,
+    onload: (r) => resolve(r.status >= 200 && r.status < 300 ? null : `ntfy gaf fout ${r.status}`),
+    onerror: () => resolve('geen verbinding'),
+    ontimeout: () => resolve('geen antwoord'),
+  }));
+
+  // A deal only counts as reported once ntfy has accepted the push; until then it is tried again every few minutes.
+  const alertKey = (it) => `${it.promo?.label || ''}|${it.price}`;
+  let sending = false;
+  async function notifyDeals() {
+    if (sending) return;
     const settings = loadSettings();
     const list = loadList();
+    let changed = false;
     const fresh = [];
     for (const it of Object.values(list.items)) {
-      if (!isDeal(it)) { it.lastAlertKey = null; continue; }
-      const k = `${it.promo?.label || ''}|${it.price}`;
-      if (it.lastAlertKey !== k) { fresh.push(it); it.lastAlertKey = k; }
+      if (isDeal(it)) { if (it.lastAlertKey !== alertKey(it)) fresh.push(it); }
+      else if (it.lastAlertKey || it.shownAlertKey) { it.lastAlertKey = it.shownAlertKey = null; changed = true; }
     }
-    saveList(list);
-    if (!fresh.length || !settings.notify) return;
-    const line = (it) => `${ADAPTERS[it.store]?.short || it.store}: ${it.name} ${euro(it.price)}${it.promo ? ` (${it.promo.label})` : ''}`;
-    GM_notification({
-      title: fresh.length === 1 ? 'Deal op je watchlist' : `${fresh.length} deals op je watchlist`,
-      text: fresh.slice(0, 5).map(line).join('\n') + (fresh.length > 5 ? `\n+${fresh.length - 5} meer` : ''),
-      timeout: 15000,
-      onclick: () => { window.focus(); if (BACKGROUND) window.open(fresh.length === 1 ? fresh[0].url : 'https://www.ah.nl/', '_blank'); else if (!$('#dw-panel')) renderPanel(); },
-    });
-    if (settings.ntfyTopic) {
-      GM_xmlhttpRequest({
-        method: 'POST',
-        url: `https://ntfy.sh/${encodeURIComponent(settings.ntfyTopic)}?title=${encodeURIComponent(fresh.length === 1 ? `Deal: ${fresh[0].name}` : `${fresh.length} nieuwe deals`)}`,
-        headers: { Tags: 'shopping_cart', ...(fresh.length === 1 ? { Click: fresh[0].url } : {}) },
-        data: fresh.map(line).join('\n'),
-        onerror: () => toast('ntfy-melding versturen mislukt', true),
+    const busy = Date.now() - GM_getValue(ALERT_LOCK_KEY, 0) < 60 * 1000; // another tab is sending
+    if (!fresh.length || !settings.notify || busy) { if (changed) saveList(list); return; }
+    GM_setValue(ALERT_LOCK_KEY, Date.now());
+    const line = (it) => `${ADAPTERS[it.store]?.short || it.store}: ${it.name} ${euro(it.price)}${it.promo ? ` (${[it.promo.label, showDates(it.promo.validity)].filter(Boolean).join(', ')})` : ''}`;
+    const unseen = fresh.filter((it) => it.shownAlertKey !== alertKey(it));
+    for (const it of unseen) it.shownAlertKey = alertKey(it);
+    if (changed || unseen.length) saveList(list);
+    if (unseen.length) {
+      GM_notification({
+        title: unseen.length === 1 ? 'Deal op je watchlist' : `${unseen.length} deals op je watchlist`,
+        text: unseen.slice(0, 5).map(line).join('\n') + (unseen.length > 5 ? `\n+${unseen.length - 5} meer` : ''),
+        timeout: 15000,
+        onclick: () => { window.focus(); if (BACKGROUND) window.open(unseen.length === 1 ? unseen[0].url : 'https://www.ah.nl/', '_blank'); else if (!$('#dw-panel')) renderPanel(); },
       });
     }
+    if (settings.ntfyTopic) {
+      sending = true;
+      const error = await postNtfy(settings.ntfyTopic, {
+        title: fresh.length === 1 ? `Deal: ${fresh[0].name}` : `${fresh.length} nieuwe deals`,
+        body: fresh.map(line).join('\n'), tags: 'shopping_cart', click: fresh.length === 1 ? fresh[0].url : null,
+      });
+      sending = false;
+      if (error) toast(`Melding naar je telefoon mislukt: ${error}`, true);
+      else {
+        const now = loadList();
+        for (const it of fresh) if (now.items[it.key]) now.items[it.key].lastAlertKey = alertKey(it);
+        saveList(now);
+      }
+      const s = loadSettings();
+      if ((s.ntfyError || null) !== error) { s.ntfyError = error; saveSettings(s); }
+    }
+    GM_setValue(ALERT_LOCK_KEY, 0);
   }
 
   // Test run: report every product to ntfy, deal or not.
@@ -1134,12 +1295,10 @@
       : it.lastError ? `✗ ${sn(it)}: ${it.name}: ${String(it.lastError).slice(0, 80)}`
       : `✓ ${sn(it)}: ${it.name} ${euro(it.price)}${it.promo ? ` (${it.promo.label})` : ''}${isDeal(it) ? ' → deal' : ''}`);
     if (!topic) { alert('Geen ntfy-topic ingesteld (menu: ntfy instellen).\n\n' + lines.join('\n')); return; }
-    GM_xmlhttpRequest({
-      method: 'POST',
-      url: `https://ntfy.sh/${encodeURIComponent(topic)}?title=${encodeURIComponent(`Test deal-check: ${okCount} ok, ${ah.length - okCount} niet gelukt`)}`,
-      headers: { Tags: 'test_tube', Priority: '2' },
-      data: lines.join('\n') || 'geen producten op je watchlist',
-    });
+    postNtfy(topic, {
+      title: `Test deal-check: ${okCount} ok, ${ah.length - okCount} niet gelukt`,
+      body: lines.join('\n') || 'geen producten op je watchlist', tags: 'test_tube', priority: '2',
+    }).then((error) => { if (error) alert(`Melding versturen mislukt: ${error}`); });
   }
 
   // ---------- menu, sync, start ----------
@@ -1147,8 +1306,17 @@
   const SCRIPT_URL = 'https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js';
   {
     const list = loadList();
-    if (activateStarted(list)) { saveList(list); setTimeout(() => { notifyDeals(); refreshButtons(); }, 3000); }
+    if (applyPromoDates(list)) saveList(list);
   }
+  // Runs every few minutes, because a tab can stay open for days.
+  function tick() {
+    const list = loadList();
+    if (applyPromoDates(list)) { saveList(list); refreshButtons(); }
+    notifyDeals(); // new deals, and pushes that failed earlier
+    if (loadSettings().autoCheck && dueKeys().length) checkAll({ silent: true, all: false });
+  }
+  setInterval(tick, 5 * 60 * 1000);
+  setTimeout(() => notifyDeals(), 3000);
 
   // One Tampermonkey menu item that opens a small menu with all actions (Tampermonkey has no submenus).
   const COMMANDS = [];
@@ -1167,7 +1335,7 @@
     for (const [name, fn] of COMMANDS) {
       const b = document.createElement('button');
       b.type = 'button';
-      b.textContent = name;
+      b.textContent = typeof name === 'function' ? name() : name;
       b.style.cssText = 'display:block;width:100%;text-align:left;margin:4px 0;padding:8px 10px;border:1px solid #ddd;border-radius:6px;background:#f7f7f7;color:#222;cursor:pointer;font:inherit;';
       b.addEventListener('click', () => { bg.remove(); fn(); });
       box.appendChild(b);
@@ -1180,7 +1348,7 @@
   GM_registerMenuCommand('Deal Watchlist…', openMenu);
   cmd('Test: alles nu checken + samenvatting naar telefoon', () => {
     if (!BACKGROUND) toast('Test gestart, je krijgt zo een melding op je telefoon');
-    checkAll(true, true).then(sendTestSummary);
+    checkAll({ silent: true, ignoreLock: true }).then(sendTestSummary);
   });
   cmd('Script bijwerken', () => {
     window.open(`${SCRIPT_URL}?t=${Date.now()}`, '_blank');
@@ -1191,36 +1359,41 @@
     const t = prompt('Je ntfy-topic (leeg = geen pushmeldingen vanuit de browser):', s.ntfyTopic || '');
     if (t == null) return;
     s.ntfyTopic = t.trim();
+    s.ntfyError = null;
     saveSettings(s);
+    refreshButtons();
+    scheduleNotify();
     alert(s.ntfyTopic ? `ntfy ingesteld: ${s.ntfyTopic}` : 'ntfy uitgezet');
   });
   cmd('GitHub koppelen', connectGithub);
   if (BACKGROUND) {
     // Any other site: only the background check, nothing else.
-    const s = loadSettings();
-    const due = !s.lastAutoCheck || Date.now() - new Date(s.lastAutoCheck).getTime() > s.autoCheckHours * 3600 * 1000;
-    const hasAh = Object.values(loadList().items).some((it) => BROWSER_STORES.has(it.store));
-    if (TEST_RUN) setTimeout(() => checkAll(true, true).then(sendTestSummary), 5000);
-    else if (s.autoCheck && (due || FORCE_CHECK) && hasAh) setTimeout(() => checkAll(true), FORCE_CHECK ? 5000 : 15000 + Math.random() * 10000);
+    if (TEST_RUN) setTimeout(() => checkAll({ silent: true, ignoreLock: true }).then(sendTestSummary), 5000);
+    else if (FORCE_CHECK) setTimeout(() => checkAll({ silent: true }), 5000);
+    else setTimeout(tick, 15000 + Math.random() * 10000);
     return;
   }
   cmd('Open watchlist', togglePanel);
-  cmd('Prijzen nu checken', () => checkAll(false));
-  cmd('Automatisch checken aan/uit', () => {
+  cmd('Prijzen nu checken', () => checkAll());
+  cmd(() => `Automatisch checken: ${loadSettings().autoCheck ? 'aan' : 'uit'} (klik om te wijzigen)`, () => {
     const s = loadSettings();
     s.autoCheck = !s.autoCheck;
     saveSettings(s);
+    refreshButtons();
     toast(`Automatisch checken ${s.autoCheck ? 'aan' : 'uit'}`);
   });
   cmd('Watchlist nu naar GitHub sturen', () => (loadGh().token ? syncNow(true) : connectGithub()));
-  cmd('Meldingen aan/uit', () => {
+  cmd(() => `Meldingen: ${loadSettings().notify ? 'aan' : 'uit'} (klik om te wijzigen)`, () => {
     const s = loadSettings();
     s.notify = !s.notify;
     saveSettings(s);
+    refreshButtons();
     toast(`Meldingen ${s.notify ? 'aan' : 'uit'}`);
   });
 
   GM_addValueChangeListener(LIST_KEY, (_n, _o, _v, remote) => { if (remote) refreshButtons(); });
+
+  document.addEventListener('keydown', (e) => { if (e.key === 'Escape' && !$('#dw-menu')) $('#dw-panel')?.remove(); });
 
   scan();
   updateFab();
@@ -1230,9 +1403,5 @@
     if (pullDue) setTimeout(() => syncNow(false, true), 1500); else scheduleSync();
   }
 
-  const s = loadSettings();
-  const due = !s.lastAutoCheck || Date.now() - new Date(s.lastAutoCheck).getTime() > s.autoCheckHours * 3600 * 1000;
-  const stale = (it) => !it.lastSeenAt || Date.now() - new Date(it.lastSeenAt).getTime() > s.autoCheckHours * 3600 * 1000;
-  const ahStale = STORE === 'ah' && Object.values(loadList().items).some((it) => it.store === 'ah' && (stale(it) || it.lastError));
-  if (s.autoCheck && (due || ahStale) && Object.keys(loadList().items).length) setTimeout(() => checkAll(true, false, ahStale && !due ? 'ah' : null), 8000);
+  setTimeout(tick, 8000);
 })();
