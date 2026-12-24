@@ -38,16 +38,21 @@ const item = (store, id, over = {}) => ({
 
 // ---------- fake Tampermonkey ----------
 const browser = await chromium.launch();
-async function open(url, { items = [], settings = {}, pages = {}, ntfyStatus = 200, now = NOW, store = {} } = {}) {
+async function open(url, { items = [], settings = {}, pages = {}, ntfyStatus = 200, now = NOW, store = {}, github = {} } = {}) {
   const context = await browser.newContext({ timezoneId: 'Europe/Amsterdam', locale: 'nl-NL', viewport: { width: 1280, height: 800 } });
   const page = await context.newPage();
-  const t = { page, reqs: [], pushes: [], errors: [], ntfyStatus };
+  const t = { page, reqs: [], pushes: [], puts: [], errors: [], ntfyStatus };
   page.on('pageerror', (e) => t.errors.push(e.message));
   const body = (u) => { const v = pages[u.split(/[?#]/)[0]]; return typeof v === 'function' ? v() : v; };
   await page.exposeFunction('__xhr', (o) => {
     if (o.url.startsWith('https://ntfy.sh/')) {
       t.pushes.push({ url: decodeURIComponent(o.url), data: o.data, headers: o.headers });
       return t.ntfyStatus === 0 ? { error: true } : { status: t.ntfyStatus, responseText: '{}' };
+    }
+    if (o.url.startsWith('https://api.github.com/')) {
+      const file = o.url.split('/contents/')[1].split('?')[0];
+      if (o.method === 'PUT') { t.puts.push(o.url); github[file] = Buffer.from(JSON.parse(o.data).content, 'base64').toString(); return { status: 200, responseText: '{}' }; }
+      return github[file] == null ? { status: 404, responseText: '{}' } : { status: 200, responseText: JSON.stringify({ sha: '1', content: Buffer.from(github[file]).toString('base64') }) };
     }
     t.reqs.push(o.url);
     const b = body(o.url);
@@ -85,6 +90,7 @@ async function open(url, { items = [], settings = {}, pages = {}, ntfyStatus = 2
   // Let fake time pass in steps, giving the real network round trips a moment in between.
   t.pass = async (ms, step = 5000) => { for (let d = 0; d < ms; d += step) { await page.clock.runFor(Math.min(step, ms - d)); await new Promise((r) => setTimeout(r, 6)); } };
   t.panel = async () => { await page.click('#dw-fab'); await page.waitForSelector('#dw-panel'); };
+  t.unfold = (id) => t.page.click(`[data-more="${id}"]`);
   t.close = () => context.close();
   return t;
 }
@@ -103,7 +109,7 @@ test('a promotion whose end date has passed is no longer a deal', async () => {
   await t.close();
 });
 test('no push for an upcoming promotion that already ended before the browser was opened', async () => {
-  const t = await open('https://www.ah.nl/', { pages: AHHOME, now: '2026-12-29T12:00:00+01:00', settings: { autoCheck: false },
+  const t = await open('https://www.ah.nl/', { pages: AHHOME, now: '2026-12-29T12:00:00+01:00', settings: { autoCheck: false, weekly: false },
     items: [item('ah', 'wi1', { upcoming: { label: '1+1 gratis', validity: '2026-12-21 t/m 2026-12-27', price: 4 } })] });
   await t.pass(10000);
   assert.equal(t.pushes.length, 0);
@@ -258,6 +264,7 @@ test('best earlier deal counts "2 voor 3.99" per item', async () => {
   const t = await open('https://www.ah.nl/', { pages: AHHOME, settings: { autoCheck: false },
     items: [item('ah', 'wi1', { history: [{ at: ago(60 * 24 * HOUR), price: 2.79, originalPrice: null, promo: '2 voor 3.99' }, { at: ago(50 * 24 * HOUR), price: 2.79, originalPrice: null, promo: null }] })] });
   await t.panel();
+  await t.unfold('ah:wi1');
   assert.match(await t.page.innerText('#dw-panel'), /€2,00 per stuk/);
   await t.close();
 });
@@ -267,6 +274,7 @@ const many = () => Array.from({ length: 20 }, (_, i) => item('ah', `wi${100 + i}
 test('changing a product far down the list keeps the scroll position', async () => {
   const t = await open('https://www.ah.nl/', { pages: AHHOME, items: many(), settings: { autoCheck: false } });
   await t.panel();
+  await t.unfold('ah:wi115');
   const top = () => t.page.$eval('#dw-panel .dw-body', (b) => b.scrollTop);
   await t.page.$eval('#dw-panel .dw-body', (b) => { b.scrollTop = 600; });
   const before = await top();
@@ -278,12 +286,119 @@ test('changing a product far down the list keeps the scroll position', async () 
 test('typing a target price is not interrupted by an update from another tab', async () => {
   const t = await open('https://www.ah.nl/', { pages: AHHOME, items: many(), settings: { autoCheck: false } });
   await t.panel();
+  await t.unfold('ah:wi101');
   await t.page.click('[data-target="ah:wi101"]');
   await t.page.keyboard.type('2');
   await t.page.evaluate(() => window.__listeners['watchlist.v1']('', null, null, true));
   await t.page.keyboard.type('.50');
   await t.page.keyboard.press('Tab');
   assert.equal((await t.list())['ah:wi101'].targetPrice, 2.5);
+  await t.close();
+});
+// ---------- 0.12.0 ----------
+const WALL = '<html><body>x</body></html>';
+const shopPushes = (t) => t.pushes.filter((p) => /Open ah\.nl|kan niet worden gelezen|Open plus/.test(p.url));
+test('AH not read for 2 days: one push asking to open ah.nl', async () => {
+  const old = { lastSeenAt: ago(60 * HOUR), lastCheckedAt: ago(7 * HOUR) };
+  const t = await open('https://feedly.com/i', { pages: { ...FEEDLY, [URLS.ah('wi1')]: WALL, [URLS.ah('wi2')]: WALL }, items: [item('ah', 'wi1', old), item('ah', 'wi2', old)] });
+  await t.pass(20 * HOUR, MIN);
+  assert.equal(shopPushes(t).length, 1);
+  assert.match(t.pushes[0].url, /Open ah\.nl/);
+  await t.close();
+});
+test('back from holiday with old errors: no warning when the shop can be read again', async () => {
+  const old = { lastSeenAt: ago(200 * HOUR), lastCheckedAt: ago(190 * HOUR), lastError: 'netwerkfout' };
+  const t = await open('https://feedly.com/i', { pages: { ...FEEDLY, [URLS.jumbo('1PAK')]: jumboPage() }, items: [item('jumbo', '1PAK', old)] });
+  await t.pass(10 * MIN);
+  assert.equal(t.pushes.length, 0);
+  await t.close();
+});
+test('target price counts per item: 1+1 at €4 reaches a target of €2,50, 2+1 does not', async () => {
+  for (const [label, want] of [['1+1 gratis', 1], ['2+1 gratis', 0]]) {
+    const t = await open('https://www.ah.nl/', { pages: AHHOME, settings: { autoCheck: false }, items: [item('ah', 'wi1', { watchFor: 'target', targetPrice: 2.5, promo: { label, validity: null } })] });
+    await t.pass(10000);
+    assert.equal(t.pushes.length, want, label);
+    await t.close();
+  }
+});
+test('weekly overview: once, on Monday after the price check', async () => {
+  const at = '2026-12-28T06:50:00+01:00', seen = '2026-12-28T05:45:00Z';
+  const t = await open('https://feedly.com/i', { now: at, pages: FEEDLY, settings: { lastAutoCheck: seen },
+    items: [item('ah', 'wi1', { lastSeenAt: seen, lastCheckedAt: seen, promo: { label: '1+1 gratis', validity: '2026-12-28 t/m 2027-01-03' }, lastAlertKey: '1+1 gratis|4' }),
+      item('jumbo', '1PAK', { lastSeenAt: seen, lastCheckedAt: seen, upcoming: { label: '2e gratis', validity: '2026-12-30 t/m 2027-01-05', price: 4 } })] });
+  await t.pass(9 * MIN, MIN);
+  assert.equal(t.pushes.length, 0);
+  await t.pass(3 * HOUR, MIN);
+  assert.equal(t.pushes.length, 1);
+  assert.match(t.pushes[0].url, /Weekoverzicht: 1 deal$/);
+  assert.match(t.pushes[0].data, /AH: Product wi1, 1\+1 gratis \(€2,00 per stuk, 28 dec t\/m 3 jan\)/);
+  assert.match(t.pushes[0].data, /Binnenkort:\n• Jumbo/);
+  await t.close();
+});
+test('no weekly overview on Thursday', async () => {
+  const t = await open('https://feedly.com/i', { pages: FEEDLY, items: [item('ah', 'wi1')] });
+  await t.pass(2 * HOUR, MIN);
+  assert.equal(t.pushes.length, 0);
+  await t.close();
+});
+test('a new product is watched for 1+1 by default, existing products keep their choice', async () => {
+  const t = await open('https://www.ah.nl/', { pages: { 'https://www.ah.nl/': BLANK + ahTile() }, settings: { autoCheck: false }, items: [item('ah', 'wi9', { watchFor: undefined })] });
+  await t.page.click('.dw-btn');
+  assert.equal((await t.list())['ah:wi1'].watchFor, '1+1');
+  assert.equal((await t.list())['ah:wi9'].watchFor, undefined);
+  await t.close();
+});
+test('the panel is split into Deals, Binnenkort and Overig, with details folded', async () => {
+  const t = await open('https://www.ah.nl/', { pages: AHHOME, settings: { autoCheck: false }, items: [item('ah', 'wi1', { promo: { label: '1+1 gratis', validity: null }, lastAlertKey: '1+1 gratis|4' }),
+    item('ah', 'wi2', { upcoming: { label: '1+1 gratis', validity: '2026-12-28 t/m 2027-01-03', price: 4 } }), item('ah', 'wi3')] });
+  await t.panel();
+  assert.deepEqual(await t.page.$$eval('#dw-panel h4', (h) => h.map((x) => x.textContent)), ['Deals (1)', 'Binnenkort (1)', 'Overig (1)']);
+  assert.equal(await t.page.$$eval('#dw-panel [data-watch]', (x) => x.length), 0);
+  await t.close();
+});
+const TONY = () => [item('ah', 'wi1', { name: "Tony's Chocolonely Reep melk hazelnoot", price: 3.59 }), item('jumbo', '1PAK', { name: "Tony's Chocolonely Melk Chocolade reep Hazelnoot 180 g", price: 3.29 }), item('ah', 'wi2', { name: 'De Cecco Fusilli nr34' })];
+test('the same product at two shops is suggested, linked into one row with the cheapest first, and unlinked', async () => {
+  const t = await open('https://www.ah.nl/', { pages: AHHOME, settings: { autoCheck: false }, items: TONY() });
+  await t.panel();
+  await t.page.click('text=Koppel >> nth=0');
+  let l = await t.list();
+  assert.ok(l['ah:wi1'].group && l['ah:wi1'].group === l['jumbo:1PAK'].group);
+  assert.equal(l['ah:wi2'].group, undefined);
+  assert.equal(await t.page.$$eval('#dw-panel .dw-row', (x) => x.length), 2);
+  assert.match(await t.page.innerText('#dw-panel .dw-row:has-text("Tony") .dw-price'), /3,29/);
+  await t.page.click('.dw-row:has-text("Tony") [data-more]');
+  await t.page.selectOption('[data-link="ah:wi1"]', '');
+  await t.pass(100);
+  l = await t.list();
+  assert.equal(l['ah:wi1'].group, undefined);
+  assert.equal(l['jumbo:1PAK'].group, undefined);
+  await t.close();
+});
+test('"Nee" hides the suggestion to link', async () => {
+  const t = await open('https://www.ah.nl/', { pages: AHHOME, settings: { autoCheck: false }, items: TONY() });
+  await t.panel();
+  await t.page.click('[data-link-no] >> nth=0');
+  assert.equal(await t.page.$$eval('[data-link-yes]', (x) => x.length), 0);
+  await t.close();
+});
+test('price history is combined with the copy in GitHub and saved once a day', async () => {
+  const h = (d, price, promo = null) => ({ at: ago(d * 24 * HOUR), price, originalPrice: null, promo });
+  const github = { 'history.json': JSON.stringify({ version: 1, items: { 'ah:wi1': [h(400, 1), h(90, 3, '1+1 gratis')], 'ah:gone': [h(30, 5)] } }) };
+  const t = await open('https://feedly.com/i', { pages: FEEDLY, items: [item('ah', 'wi1', { history: [h(2, 4)] })], github, store: { 'github.v1': { token: 'x', lastPullAt: ago(MIN) } } });
+  await t.pass(3 * HOUR, MIN);
+  const saved = JSON.parse(github['history.json']).items;
+  assert.deepEqual(saved['ah:wi1'].map((x) => x.price), [3, 4]);
+  assert.equal(saved['ah:gone'].length, 1);
+  assert.deepEqual((await t.list())['ah:wi1'].history.map((x) => x.price), [3, 4]);
+  assert.equal((await t.list())['ah:wi1'].lowestPrice, 3);
+  assert.equal(t.puts.filter((u) => u.includes('history.json')).length, 1);
+  await t.close();
+});
+test('an unreadable history.json in GitHub is not overwritten', async () => {
+  const github = { 'history.json': 'not json' };
+  const t = await open('https://feedly.com/i', { pages: FEEDLY, items: [item('ah', 'wi1', { history: [{ at: ago(HOUR), price: 4, promo: null }] })], github, store: { 'github.v1': { token: 'x', lastPullAt: ago(MIN) } } });
+  await t.pass(HOUR, MIN);
+  assert.equal(github['history.json'], 'not json');
   await t.close();
 });
 test('gratis verzending is not a promotion at HEMA', async () => {
@@ -307,10 +422,11 @@ test('the page scripts raise no errors', async () => {
   assert.deepEqual(t.errors, []);
   await t.close();
 });
-if (/dw-undo/.test(SCRIPT)) test('a removed product can be put back with its history', async () => {
+test('a removed product can be put back with its history', async () => {
   const h = [{ at: ago(HOUR), price: 4, originalPrice: null, promo: null }];
   const t = await open('https://www.ah.nl/', { pages: AHHOME, items: [item('ah', 'wi1', { history: h })], settings: { autoCheck: false } });
   await t.panel();
+  await t.unfold('ah:wi1');
   await t.page.click('[data-remove]');
   assert.deepEqual(Object.keys(await t.list()), []);
   await t.page.click('.dw-undo');
@@ -320,7 +436,9 @@ if (/dw-undo/.test(SCRIPT)) test('a removed product can be put back with its his
 
 let failed = 0;
 const only = process.env.ONLY;
-for (const [name, fn] of tests) {
+const [part, parts] = (process.env.PART || '1/1').split('/').map(Number); // PART=2/4 runs the second quarter
+for (const [i, [name, fn]] of tests.entries()) {
+  if (i % parts !== part - 1) continue;
   if (only && !name.includes(only)) continue;
   try { await fn(); console.log('ok    ' + name); } catch (e) { failed++; console.log('FAIL  ' + name + '\n        ' + String(e.message).split('\n').slice(0, 6).join('\n        ')); }
 }
