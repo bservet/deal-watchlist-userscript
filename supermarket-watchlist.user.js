@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Supermarket Deal Watchlist (AH, Jumbo, Dirk, PLUS, HEMA)
 // @namespace    deals.watchlist
-// @version      0.12.0
+// @version      0.12.1
 // @updateURL    https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @downloadURL  https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @description  Add products from ah.nl, jumbo.com, dirk.nl, plus.nl and hema.nl to one watchlist. Checks your watchlist in the background while you browse and pushes deals to your phone (ntfy).
@@ -1022,7 +1022,7 @@
       ${named ? `<div>${storeBadge(it)} ${productLink(it)}</div>` : ''}
       <div class="dw-meta">${best ? `beste eerdere deal: ${esc(best.promo)}, ${euro(best.price)}${Math.abs(best.unit - best.price) > 0.005 ? ` (≈ ${euro(best.unit)} per stuk)` : ''} op ${new Date(best.at).toLocaleDateString('nl-NL')}` : 'beste eerdere deal: nog niet bekend'}</div>
       <div class="dw-meta">laagste ${euro(it.lowestPrice)} · prijs van ${showTime(it.lastSeenAt)}</div>
-      ${checkFailed(it) ? `<div class="dw-meta dw-err-text">check ${showTime(it.lastCheckedAt)} mislukt: ${esc(it.lastError)}</div>` : ''}
+      ${checkFailed(it) ? `<div class="dw-meta dw-err-text">check ${showTime(it.lastCheckedAt)} mislukt: ${esc(it.lastError)}${visitHelps(it) && it.lastError !== AH_VISIT_NEEDED ? `; wordt opnieuw geprobeerd zodra je ${esc(ADAPTERS[it.store].host.replace('www.', ''))} opent` : ''}</div>` : ''}
       <div class="dw-fields">
         <label>melding bij ${watchSelect(`data-watch="${esc(it.key)}"`, it.watchFor || 'any')}</label>
         <label title="Ook een melding als één stuk, met de aanbieding meegerekend, op of onder dit bedrag komt">of per stuk onder € <input type="number" step="0.01" min="0" data-target="${esc(it.key)}" value="${esc(it.targetPrice ?? '')}"></label>
@@ -1275,7 +1275,7 @@
   function gmGet(url) {
     return new Promise((resolve, reject) => GM_xmlhttpRequest({
       method: 'GET', url, timeout: 20000,
-      onload: (r) => (r.status >= 200 && r.status < 300 ? resolve(r.responseText) : reject(new Error('HTTP ' + r.status))),
+      onload: (r) => (r.status >= 200 && r.status < 300 ? resolve(r.responseText) : reject(new Error(`HTTP ${r.status} (van een andere site)`))),
       onerror: () => reject(new Error('netwerkfout')),
       ontimeout: () => reject(new Error('timeout')),
     }));
@@ -1302,13 +1302,28 @@
 
   // Only used when the request came from another site; on ah.nl itself visiting AH is no solution.
   const AH_VISIT_NEEDED = 'AH vroeg om een beveiligingscheck; wordt gecheckt zodra je ah.nl opent';
+  // A shop can refuse requests that come from another site (AH shows a security page, Jumbo drops the connection).
+  // These errors only come from such requests, so then the product is read again as soon as you are on the shop's own site.
+  const visitHelps = (it) => !!ADAPTERS[it.store]?.fetchable
+    && (it.lastError === AH_VISIT_NEEDED || /^(netwerkfout|timeout)$|\(van een andere site\)$/.test(it.lastError || ''));
+  // The page as the shop's own site gets it. Has a time limit: one request without an answer would block every later check.
+  async function ownSiteGet(url) {
+    const stop = new AbortController();
+    const timer = setTimeout(() => stop.abort(), 20000);
+    try {
+      const r = await fetch(url, { credentials: 'include', signal: stop.signal });
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return await r.text();
+    } catch (e) {
+      throw new Error(stop.signal.aborted ? 'geen antwoord van de site' : /^HTTP/.test(e.message) ? e.message : 'de site weigerde het verzoek of er was geen verbinding');
+    } finally { clearTimeout(timer); }
+  }
+
   async function fetchProduct(it) {
     const a = ADAPTERS[it.store];
     if (a.fetchable) {
       // On the shop's own site, read the page like the site itself does (with your normal session there).
-      const html = it.store === STORE
-        ? await fetch(it.url, { credentials: 'include' }).then((r) => { if (!r.ok) throw new Error('HTTP ' + r.status); return r.text(); })
-        : await gmGet(it.url);
+      const html = await (it.store === STORE ? ownSiteGet(it.url) : gmGet(it.url));
       const doc = new DOMParser().parseFromString(html, 'text/html');
       if (it.store === 'ah' && html.length < 20000 && !doc.title) throw new Error(STORE === 'ah' ? 'AH vroeg om een beveiligingscheck; wordt later opnieuw geprobeerd' : AH_VISIT_NEEDED);
       const p = a.parseProductPage(doc, it.url);
@@ -1330,7 +1345,7 @@
     const maxAge = loadSettings().autoCheckHours * 3600 * 1000;
     return Object.values(loadList().items).filter((it) => canCheckHere(it) && (
       !it.lastCheckedAt || Date.now() - new Date(it.lastCheckedAt).getTime() > maxAge
-      || (STORE === 'ah' && it.store === 'ah' && it.lastError === AH_VISIT_NEEDED))).map((it) => it.key);
+      || (it.store === STORE && visitHelps(it)))).map((it) => it.key);
   }
 
   const LOCK_MS = 3 * 60 * 1000; // refreshed after every product, so an older lock belongs to a closed tab
@@ -1480,7 +1495,7 @@
   function shopReport({ store, unread, all }) {
     const a = ADAPTERS[store];
     const last = unread.map((it) => it.lastSeenAt).filter(Boolean).sort().pop();
-    const visit = !a.fetchable || unread.some((it) => it.lastError === AH_VISIT_NEEDED);
+    const visit = !a.fetchable || unread.some(visitHelps);
     return {
       title: visit ? `Open ${a.host.replace('www.', '')} even in je browser` : `${a.label} kan niet worden gelezen`,
       body: `${unread.length} van je ${all} ${a.short}-producten ${last ? `zijn niet gelezen sinds ${showTime(last)}` : 'zijn nog nooit gelezen'}, dus je kunt deals missen.`

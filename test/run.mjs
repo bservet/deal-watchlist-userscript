@@ -10,6 +10,7 @@ const scriptPath = process.argv[2] || new URL('../supermarket-watchlist.user.js'
 const SCRIPT = fs.readFileSync(scriptPath, 'utf8');
 const NOW = '2026-12-24T12:00:00+01:00';
 const MIN = 60 * 1000, HOUR = 60 * MIN;
+const NO_CONNECTION = Symbol('no connection'), NO_ANSWER = Symbol('no answer');
 const ago = (ms) => new Date(new Date(NOW).getTime() - ms).toISOString();
 
 // ---------- made-up shop pages ----------
@@ -56,6 +57,7 @@ async function open(url, { items = [], settings = {}, pages = {}, ntfyStatus = 2
     }
     t.reqs.push(o.url);
     const b = body(o.url);
+    if (b === NO_CONNECTION) return { error: true };
     return b == null ? { status: 404, responseText: '' } : { status: 200, responseText: b };
   });
   await context.route('**/*', (r) => {
@@ -63,6 +65,8 @@ async function open(url, { items = [], settings = {}, pages = {}, ntfyStatus = 2
     if (r.request().resourceType() === 'image') return r.abort();
     if (r.request().resourceType() !== 'document') t.reqs.push(u);
     const b = body(u);
+    if (b === NO_CONNECTION) return r.abort();
+    if (b === NO_ANSWER) return undefined;
     return b == null ? r.fulfill({ status: 404, body: '' }) : r.fulfill({ contentType: 'text/html; charset=utf-8', body: b });
   });
   const seed = {
@@ -304,6 +308,36 @@ test('AH not read for 2 days: one push asking to open ah.nl', async () => {
   await t.pass(20 * HOUR, MIN);
   assert.equal(shopPushes(t).length, 1);
   assert.match(t.pushes[0].url, /Open ah\.nl/);
+  await t.close();
+});
+test('Jumbo drops requests from other sites: the push asks to open jumbo.com', async () => {
+  const old = { lastSeenAt: ago(60 * HOUR), lastCheckedAt: ago(7 * HOUR) };
+  const t = await open('https://feedly.com/i', { pages: { ...FEEDLY, [URLS.jumbo('1PAK')]: NO_CONNECTION }, items: [item('jumbo', '1PAK', old)] });
+  await t.pass(5 * MIN);
+  assert.match(t.pushes[0].url, /Open jumbo\.com/);
+  await t.close();
+});
+const JUMBOHOME = { 'https://www.jumbo.com/': BLANK };
+test('on jumbo.com, products that failed from another site are read right away', async () => {
+  const t = await open('https://www.jumbo.com/', { pages: { ...JUMBOHOME, [URLS.jumbo('1PAK')]: jumboPage({ price: '3,11' }) }, items: [item('jumbo', '1PAK', { lastError: 'netwerkfout' })] });
+  await t.pass(20000);
+  const it = (await t.list())['jumbo:1PAK'];
+  assert.equal(it.price, 3.11);
+  assert.equal(it.lastError, null);
+  await t.close();
+});
+test('if Jumbo also refuses on its own site, it is not asked again every few minutes', async () => {
+  const t = await open('https://www.jumbo.com/', { pages: { ...JUMBOHOME, [URLS.jumbo('1PAK')]: NO_CONNECTION }, items: [item('jumbo', '1PAK', { lastError: 'netwerkfout' })] });
+  await t.pass(20 * MIN, 2000);
+  assert.equal(t.reqs.length, 2); // the check and its single retry
+  await t.close();
+});
+test('a shop that never answers does not block the check of the other products', async () => {
+  const old = { lastCheckedAt: null };
+  const t = await open('https://www.jumbo.com/', { pages: { ...JUMBOHOME, [URLS.jumbo('1PAK')]: NO_ANSWER, [URLS.jumbo('2PAK')]: jumboPage({ price: '3,11' }) }, items: [item('jumbo', '1PAK', old), item('jumbo', '2PAK', old)] });
+  await t.pass(3 * MIN);
+  assert.equal((await t.list())['jumbo:2PAK'].price, 3.11);
+  assert.equal((await t.db('checkLock')), 0);
   await t.close();
 });
 test('back from holiday with old errors: no warning when the shop can be read again', async () => {
