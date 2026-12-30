@@ -495,6 +495,22 @@ test('an activated Bonus Box offer is a deal whatever the choice, read from the 
   assert.deepEqual(t.errors, []);
   await t.close();
 });
+test('an activated Bonus Box offer stays until its end date when a later check is not signed in; other offers do not', async () => {
+  const old = { price: 2.97, originalPrice: 3.49, lastCheckedAt: ago(48 * HOUR), watchFor: '1+1' }, validity = '2026-12-21 t/m 2026-12-24';
+  const t = await open('https://feedly.com/i', { pages: { ...FEEDLY, [URLS.ah('wi1')]: ahPage({ id: 'wi1', price: 3.49 }), [URLS.ah('wi2')]: ahPage({ id: 'wi2', price: 3.49 }), [URLS.ah('wi3')]: ahPage({ id: 'wi3', price: 3.49 }) }, items: [
+    item('ah', 'wi1', { ...old, promo: { label: 'Bonus Box 15% korting', validity } }), item('ah', 'wi2', { ...old, promo: { label: '15% korting', validity } }),
+    item('ah', 'wi3', { ...old, promo: { label: 'Bonus Box 15% korting', validity: null } })] });
+  await t.pass(5 * MIN, 5000);
+  let l = await t.list();
+  assert.ok(l['ah:wi1'].lastCheckedAt > ago(HOUR));
+  assert.deepEqual([l['ah:wi1'].price, l['ah:wi1'].originalPrice, l['ah:wi1'].promo], [2.97, 3.49, { label: 'Bonus Box 15% korting', validity }]);
+  for (const k of ['ah:wi2', 'ah:wi3']) assert.deepEqual([l[k].price, l[k].promo], [3.49, null]); // wi3: no end date known, so not kept
+  await t.pass(13 * HOUR, MIN);
+  l = await t.list();
+  assert.deepEqual([l['ah:wi1'].price, l['ah:wi1'].promo], [3.49, null]);
+  assert.deepEqual(t.errors, []);
+  await t.close();
+});
 test('deals.json is not saved again while nothing changes, and is after a deal ends', async () => {
   const github = {};
   const t = await open('https://www.ah.nl/', { pages: AHHOME, now: '2026-12-27T23:00:00+01:00', settings: { autoCheck: false }, store: GH, github,

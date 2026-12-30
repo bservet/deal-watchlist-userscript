@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Supermarket Deal Watchlist (AH, Jumbo, Dirk, PLUS, HEMA)
 // @namespace    deals.watchlist
-// @version      0.14.0
+// @version      0.15.0
 // @updateURL    https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @downloadURL  https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @description  Add products from ah.nl, jumbo.com, dirk.nl, plus.nl and hema.nl to one watchlist. Checks your watchlist in the background while you browse and pushes deals to your phone (ntfy).
@@ -189,11 +189,13 @@
     target: { label: 'alleen doelprijs', min: null },
   };
 
+  const isBonusBox = (promo) => /^bonus box\b/i.test(promo?.label || '');
+
   // Is this product a deal for this person? item: { price, originalPrice, promo: {label}, targetPrice, watchFor }
   function dealReason(item) {
     if (item.targetPrice != null && item.price != null && itemPrice(item) <= item.targetPrice) return 'doelprijs';
     // AH only shows a Bonus Box offer after you activated it, so you want it whatever the discount is.
-    if (/^bonus box\b/i.test(item.promo?.label || '')) return 'Bonus Box';
+    if (isBonusBox(item.promo)) return 'Bonus Box';
     const w = WATCH_OPTIONS[item.watchFor || 'any'] || WATCH_OPTIONS.any;
     if (!item.promo || w.min == null) return null;
     if (w.min === 0) return 'aanbieding';
@@ -594,6 +596,11 @@
       item.upcoming = { label: p.promoLabel, validity: p.promoValidity, price: p.price };
       Object.assign(p, { price: p.originalPrice ?? p.price, originalPrice: null, promoLabel: null, promoValidity: null });
     } else item.upcoming = null;
+    // AH shows an activated Bonus Box offer only while you are signed in. A check from another site (or another browser
+    // container) may not be, so seeing no offer doesn't mean it is gone: keep it until its end date.
+    if (!p.promoLabel && isBonusBox(item.promo) && promoDates(item.promo.validity).end >= day) {
+      Object.assign(p, { price: item.price, originalPrice: item.originalPrice, promoLabel: item.promo.label, promoValidity: item.promo.validity });
+    }
     item.price = p.price;
     item.originalPrice = p.originalPrice ?? null;
     item.promo = p.promoLabel ? { label: p.promoLabel, validity: p.promoValidity || null } : null;
