@@ -484,6 +484,17 @@ test('deals.json holds only AH deals that match your choice, and announced ones'
   assert.deepEqual(t.errors, []);
   await t.close();
 });
+test('an activated Bonus Box offer is a deal whatever the choice, read from the product page', async () => {
+  const github = {}, page = ahPage({ price: 2.97, was: '3.49', promo: '<span>Bonus Box</span><span>15%</span><span>korting</span>', from: '2026-12-21', to: '2026-12-27' });
+  const old = { price: 3.49, lastCheckedAt: ago(48 * HOUR) };
+  const t = await open('https://www.ah.nl/', { pages: { ...AHHOME, [URLS.ah('wi1')]: page, [URLS.ah('wi2')]: page, [URLS.ah('wi3')]: ahPage({ id: 'wi3', price: 2.97, was: '3.49', promo: '15% korting', from: '2026-12-21', to: '2026-12-27' }) },
+    store: GH, github, items: [item('ah', 'wi1', { ...old, watchFor: '1+1' }), item('ah', 'wi2', { ...old, watchFor: 'target' }), item('ah', 'wi3', { ...old, watchFor: '1+1' })] });
+  await t.pass(5 * MIN, 5000);
+  const deal = { name: 'Product wi1', promo: 'Bonus Box 15% korting', price: 2.97, itemPrice: 2.97, start: '2026-12-21', end: '2026-12-27' };
+  assert.deepEqual(JSON.parse(github['deals.json']).deals, [deal, deal]);
+  assert.deepEqual(t.errors, []);
+  await t.close();
+});
 test('deals.json is not saved again while nothing changes, and is after a deal ends', async () => {
   const github = {};
   const t = await open('https://www.ah.nl/', { pages: AHHOME, now: '2026-12-27T23:00:00+01:00', settings: { autoCheck: false }, store: GH, github,

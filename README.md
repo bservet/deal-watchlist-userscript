@@ -48,7 +48,7 @@ The token is stored only in Tampermonkey on this computer, and it can do nothing
 
 - **Passive updates:** any watched product you come across while browsing gets its price updated.
 - **Checking in your browser:** while one of the shop sites, tweakers.net or feedly.com is open, the script quietly re-reads each product about every 6 hours in the background. If you close the tab halfway, the next check continues with the products that were left (one shop can only be checked while you're on its own site, see below). It sends normal requests from your own browser. A shop can refuse those, by asking for a security check or dropping the connection. Then the products are read the next time you open that shop's site. New deals give a browser notification and, with your topic set via **ntfy instellen**, a push on your phone. On tweakers.net and feedly.com the script shows nothing; it only runs the check there. Price history (and "beste eerdere deal") covers the last year. Menu **Test: alles nu checken + samenvatting naar telefoon** checks everything right away and sends a summary push, deal or not.
-- **Deal** = the price is at or below your target price, **or** there is a promotion that meets your choice in the dropdown. The script works out each promotion's real discount: 1+1 gratis = 50%, 2+1 gratis = 33%, 3e gratis = 33%, 2e halve prijs = 25%, "30% korting" = 30%, "2 voor €3,99" is compared with the normal price, and an old/new price gives its percentage. So "1+1 gratis of beter" also catches 2+2 gratis or 60% korting, but not 2+1. Promotions that don't match your choice are shown with a grey label.
+- **Deal** = the price is at or below your target price, **or** there is a promotion that meets your choice in the dropdown. The script works out each promotion's real discount: 1+1 gratis = 50%, 2+1 gratis = 33%, 3e gratis = 33%, 2e halve prijs = 25%, "30% korting" = 30%, "2 voor €3,99" is compared with the normal price, and an old/new price gives its percentage. So "1+1 gratis of beter" also catches 2+2 gratis or 60% korting, but not 2+1. A personal offer you activated yourself always counts, whatever your choice is. Other promotions that don't match your choice are shown with a grey label.
 - When a deal is new (a new promo or a new price), you get **one browser notification**. You are not alerted again for the same deal. If the push to your phone can't be delivered, the script tries again every few minutes.
 - **Shop not read:** if at least half of a shop's products could not be read for 2 days, you get a push, asking you to open that shop's site. At most once every 2 days per shop.
 - **Weekly overview:** on Monday from 7:00 (or Tuesday or Wednesday, if the browser was closed) you get a push with the current and announced deals. Switch it off in the ⚙ menu.
@@ -77,7 +77,7 @@ Not yet verified inside real Tampermonkey: the notification, the cross-site back
 
 One shop shows one tile per colour or size group, and for products with variants the price is the lowest one. That shop has no old/new prices on its pages, so its deals are detected by their promotion label (1+1, 2+1, 3+1 gratis, % korting and so on).
 
-Not covered: personal offers (loyalty programmes, app-only deals) and prices that differ per store. The script reads the public web price.
+Personal offers are only covered where the shop shows them on its product pages: at the first shop that is after you activated the offer, and while you are signed in there. Not covered: other loyalty programmes, app-only deals and prices that differ per store.
 
 ## Tests
 
