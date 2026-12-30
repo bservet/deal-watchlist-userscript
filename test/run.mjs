@@ -39,7 +39,7 @@ const item = (store, id, over = {}) => ({
 
 // ---------- fake Tampermonkey ----------
 const browser = await chromium.launch();
-async function open(url, { items = [], settings = {}, pages = {}, ntfyStatus = 200, now = NOW, store = {}, github = {} } = {}) {
+async function open(url, { items = [], settings = {}, pages = {}, ntfyStatus = 200, now = NOW, store = {}, github = {}, timeLimits = false } = {}) {
   const context = await browser.newContext({ timezoneId: 'Europe/Amsterdam', locale: 'nl-NL', viewport: { width: 1280, height: 800 } });
   const page = await context.newPage();
   const t = { page, reqs: [], pushes: [], puts: [], errors: [], ntfyStatus };
@@ -75,6 +75,8 @@ async function open(url, { items = [], settings = {}, pages = {}, ntfyStatus = 2
   };
   await page.clock.install({ time: new Date(now) });
   await page.goto(url);
+  // The fake clock also speeds up AbortSignal.timeout, so an answer would come "too late". Only on when a test asks for it.
+  if (!timeLimits) await page.evaluate(() => { AbortSignal.timeout = () => new AbortController().signal; });
   await page.evaluate((seed) => {
     const db = window.__db = JSON.parse(JSON.stringify(seed));
     const listeners = window.__listeners = {};
@@ -562,6 +564,36 @@ test('personal Jumbo offers are asked once an hour on other Jumbo pages, and not
     return n;
   };
   assert.deepEqual([await asked('https://www.jumbo.com/', GH), await asked('https://feedly.com/i', GH), await asked('https://www.jumbo.com/', {})], [1, 0, 0]);
+});
+test('a shop that never answers does not hold up deals.json', async () => {
+  const github = {};
+  const t = await open(JUMBO_OFFERS, { pages: { [JUMBO_OFFERS]: BLANK, [EXTRAS_API]: NO_ANSWER }, settings: { autoCheck: false }, store: GH, github, timeLimits: true, items: [item('ah', 'wi1', { promo: { label: '1+1 gratis', validity: null } })] });
+  await t.pass(3 * MIN);
+  assert.equal(JSON.parse(github['deals.json']).deals.length, 1);
+  assert.ok((await t.db('extras.v1')).error);
+  await t.close();
+});
+test('HEMA points go to deals.json, and stay there when you are signed out', async () => {
+  const github = {}, home = 'https://www.hema.nl/pas/vouchers', account = 'https://www.hema.nl/mijn-hema/account';
+  const page = (n) => `<!doctype html><body><p>25 punten</p><span>je hebt <span><b>${n}</b> punten</span> gespaard</span><script>"je hebt 9 punten gespaard"</script></body>`;
+  let answer = page('1.044');
+  const t = await open(home, { pages: { [home]: BLANK, [account]: () => answer }, settings: { autoCheck: false }, store: GH, github });
+  await t.pass(30000);
+  const saved = JSON.parse(github['deals.json']).hema;
+  assert.equal(saved.points, 1044);
+  assert.ok(saved.readAt >= ago(0));
+  for (const gone of [NO_CONNECTION, BLANK]) {
+    answer = gone;
+    await t.pass(10 * MIN, MIN);
+    assert.ok((await t.db('points.v1')).error);
+    assert.equal((await t.db('points.v1')).points, 1044);
+  }
+  assert.equal(dealPuts(t), 1);
+  answer = page(0);
+  await t.pass(10 * MIN, MIN);
+  assert.equal(JSON.parse(github['deals.json']).hema.points, 0);
+  assert.deepEqual(t.errors, []);
+  await t.close();
 });
 test('without a GitHub link no deals.json is sent', async () => {
   const t = await open('https://www.ah.nl/', { pages: AHHOME, settings: { autoCheck: false }, items: [item('ah', 'wi1', { promo: { label: '1+1 gratis', validity: null } })] });

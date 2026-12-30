@@ -50,6 +50,7 @@
  *   "settings.v1" = { autoCheck, autoCheckHours, notify, lastAutoCheck, ntfyTopic, defaultWatch,
  *                     weekly, weeklySent (Monday of the week), shopAlerts: { "<store>": last warning } }
  *   "extras.v1"   = { triedAt, readAt, error, deals, upcoming, packed }  (your personal Jumbo offers, for deals.json)
+ *   "points.v1"   = { triedAt, readAt, error, points }  (your HEMA points, for deals.json)
  *   "github.v1"   = { repo, token, path, lastJson, lastSyncAt, lastError }  (optional sync of watchlist.json, history.json and deals.json)
  *
  * Selectors were checked on the live sites on 12 Dec 2026. Supermarket sites
@@ -64,6 +65,7 @@
   const ALERT_LOCK_KEY = 'alertLock';
   const GH_KEY = 'github.v1';
   const EXTRAS_KEY = 'extras.v1';
+  const POINTS_KEY = 'points.v1';
   const GH_DEFAULT = { repo: 'bservet/deal-checker', path: 'watchlist.json', token: '', lastJson: null, lastSyncAt: null, lastError: null };
   const HISTORY_MAX = 200;
   const DEFAULT_SETTINGS = { autoCheck: true, autoCheckHours: 6, notify: true, lastAutoCheck: null, ntfyTopic: '', defaultWatch: '1+1', weekly: true };
@@ -1156,7 +1158,7 @@
   function scheduleSync() {
     if (!loadGh().token) return;
     clearTimeout(syncTimer);
-    syncTimer = setTimeout(() => syncNow(false).then(readExtras).then(syncDeals), 4000);
+    syncTimer = setTimeout(() => syncNow(false).then(readExtras).then(readPoints).then(syncDeals), 4000);
   }
 
   const fromBase64 = (b64) => new TextDecoder().decode(Uint8Array.from(atob(String(b64).replace(/\s/g, '')), (c) => c.charCodeAt(0)));
@@ -1273,6 +1275,11 @@
     } finally { syncingHistory = false; }
   }
 
+  // A second call while the first is still busy waits for that one, so deals.json is never sent just before the answer arrives.
+  const shared = (fn) => { let busy = null; return () => (busy ??= fn().finally(() => { busy = null; })); };
+  // Personal pages are read every few minutes while you are on the page itself, and otherwise at most once an hour.
+  const readBefore = (old, onPage) => !!old.triedAt && Date.now() - new Date(old.triedAt).getTime() < (onPage ? 1 : old.error ? 15 : 60) * 60 * 1000;
+
   // Jumbo's personal offers ("Extra's aanbiedingen"), for the Shop Cards app. Jumbo only gives them while you are signed
   // in, so they are read in a jumbo.com tab, with the read-only query Jumbo's own page uses. Never unpacks offers for you.
   const EXTRAS_QUERY = `query CustomerPromotions { customerPromotions { ${['currentWeek', 'nextWeek'].map((w) => `${w} {
@@ -1292,16 +1299,29 @@
     return null;
   }
 
-  let readingExtras = false;
-  async function readExtras() {
-    if (STORE !== 'jumbo' || readingExtras || !loadGh().token) return;
+  // Your HEMA points: "je hebt 44 punten gespaard" on your account page. Signed out, HEMA sends you to its login site instead.
+  const readPoints = shared(async () => {
+    if (STORE !== 'hema' || !loadGh().token) return;
+    const old = GM_getValue(POINTS_KEY, null) || {};
+    if (readBefore(old, /^\/(mijn-hema|pas)\b/.test(location.pathname))) return;
+    try {
+      const r = await fetch('/mijn-hema/account', { credentials: 'include', signal: AbortSignal.timeout(20000) });
+      const m = r.ok && textOf(new DOMParser().parseFromString(await r.text(), 'text/html').body).match(/je hebt\s+(\d[\d.]*)\s+punt(?:en)?\s+gespaard/i);
+      if (!m) throw new Error('geen punten gevonden op je HEMA-account');
+      GM_setValue(POINTS_KEY, { triedAt: nowIso(), readAt: nowIso(), error: null, points: +m[1].replace(/\./g, '') });
+    } catch (e) {
+      GM_setValue(POINTS_KEY, { ...old, triedAt: nowIso(), error: e.message || String(e) }); // signed out: keep what was read before
+    }
+  });
+
+  const readExtras = shared(async () => {
+    if (STORE !== 'jumbo' || !loadGh().token) return;
     const old = GM_getValue(EXTRAS_KEY, null) || {};
     const onPage = /^\/(aanbiedingen\/aanbiedingen-voor-jou|extras)\b/.test(location.pathname); // you may just have unpacked them
-    if (old.triedAt && Date.now() - new Date(old.triedAt).getTime() < (onPage ? 1 : old.error ? 15 : 60) * 60 * 1000) return;
-    readingExtras = true;
+    if (readBefore(old, onPage)) return;
     try {
       const r = await fetch('/api/graphql', {
-        method: 'POST', credentials: 'include',
+        method: 'POST', credentials: 'include', signal: AbortSignal.timeout(20000),
         headers: { 'content-type': 'application/json', 'apollographql-client-name': 'deal-watchlist', 'apollographql-client-version': '1' },
         body: JSON.stringify({ operationName: 'CustomerPromotions', variables: {}, query: EXTRAS_QUERY }),
       });
@@ -1320,10 +1340,10 @@
       });
     } catch (e) {
       GM_setValue(EXTRAS_KEY, { ...old, triedAt: nowIso(), error: e.message || String(e) }); // signed out: keep what was read before
-    } finally { readingExtras = false; }
-  }
+    }
+  });
 
-  // deals.json: the current and announced AH deals, and your personal Jumbo offers, for the Shop Cards app on the phone. The app only reads this file, so
+  // deals.json: the current and announced AH deals, your personal Jumbo offers and your HEMA points, for the Shop Cards app on the phone. The app only reads this file, so
   // the rules for what counts as a deal stay here.
   function dealsForPhone() {
     const items = Object.values(loadList().items).filter((it) => it.store === 'ah' && it.name).sort((a, b) => a.key.localeCompare(b.key));
@@ -1346,7 +1366,7 @@
   }
 
   // Saved when the deals change, and otherwise at most every 6 hours to pass on when AH was last read.
-  // `extras` is only there once Jumbo's personal offers have been read.
+  // `extras` and `hema` are only there once Jumbo's personal offers and your HEMA points have been read.
   let syncingDeals = false;
   async function syncDeals() {
     const g = loadGh();
@@ -1355,13 +1375,15 @@
     const { readAt, ...content } = dealsForPhone();
     const x = GM_getValue(EXTRAS_KEY, null);
     const extras = x?.readAt ? { deals: x.deals, upcoming: x.upcoming, packed: x.packed } : null;
-    const deals = JSON.stringify(extras ? { ...content, extras } : content);
-    const readTimes = extras ? `${readAt} ${x.readAt}` : readAt;
+    const p = GM_getValue(POINTS_KEY, null);
+    const hema = p?.readAt ? { points: p.points } : null;
+    const deals = JSON.stringify({ ...content, ...(extras && { extras }), ...(hema && { hema }) });
+    const readTimes = [readAt, extras && x.readAt, hema && p.readAt].filter(Boolean).join(' ') || null;
     if (deals === g.lastDeals && (readTimes === g.lastDealsReadAt || since(g.lastDealsAt) < 6 * 3600 * 1000)) return;
     syncingDeals = true;
     saveGh(Object.assign(loadGh(), { lastDealsTry: nowIso() }));
     const url = `https://api.github.com/repos/${g.repo}/contents/deals.json`;
-    const text = JSON.stringify({ version: 1, store: 'ah', readAt, ...content, ...(extras ? { extras: { readAt: x.readAt, ...extras } } : {}) }, null, 1) + '\n';
+    const text = JSON.stringify({ version: 1, store: 'ah', readAt, ...content, ...(extras && { extras: { readAt: x.readAt, ...extras } }), ...(hema && { hema: { readAt: p.readAt, ...hema } }) }, null, 1) + '\n';
     try {
       for (let attempt = 0; ; attempt++) {
         const cur = await ghApi('GET', url, g.token);
@@ -1695,7 +1717,7 @@
     const list = loadList();
     if (applyPromoDates(list)) { saveList(list); refreshButtons(); }
     notifyDeals().then(sendReports); // new deals, and pushes that failed earlier
-    syncHistory().then(readExtras).then(syncDeals);
+    syncHistory().then(readExtras).then(readPoints).then(syncDeals);
     if (loadSettings().autoCheck && dueKeys().length) checkAll({ silent: true, all: false });
   }
   setInterval(tick, 5 * 60 * 1000);
