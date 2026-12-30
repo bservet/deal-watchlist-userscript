@@ -32,7 +32,7 @@ Tampermonkey checks this repository for a newer version by itself (about once a 
 
 ## Connect to GitHub (backup)
 
-The userscript can keep a backup in your `deal-checker` repository: `watchlist.json` (products and choices) and `history.json` (price history, once a day). It also saves `deals.json`: the current and announced deals of the first shop, for the Shop Cards phone app. That file is saved when those deals change, and otherwise at most every 6 hours. After a reinstall, connecting again brings both back.
+The userscript can keep a backup in your `deal-checker` repository: `watchlist.json` (products and choices) and `history.json` (price history, once a day). It also saves `deals.json`: the current and announced deals of the first shop your personal offers at the second one and your points at the last one, for the Shop Cards phone app. Offers and points are read at most once an hour, in a tab of that shop where you are signed in; offers you still have to unpack are only counted. That file is saved when those deals change, and otherwise at most every 6 hours. After a reinstall, connecting again brings both back.
 
 1. Create a token at [github.com/settings/personal-access-tokens/new](https://github.com/settings/personal-access-tokens/new):
    - **Token name:** deal-watchlist. **Expiration:** 1 year, or whatever you prefer.
@@ -77,7 +77,7 @@ Not yet verified inside real Tampermonkey: the notification, the cross-site back
 
 One shop shows one tile per colour or size group, and for products with variants the price is the lowest one. That shop has no old/new prices on its pages, so its deals are detected by their promotion label (1+1, 2+1, 3+1 gratis, % korting and so on).
 
-Personal offers are only covered where the shop shows them on its product pages: at the first shop that is after you activated the offer, and while you are signed in there. Not covered: other loyalty programmes, app-only deals and prices that differ per store.
+Personal offers are only covered where the shop shows them on its product pages: at the first shop that is after you activated the offer, and while you are signed in there. Such an offer is then kept until its end date, also when a later check is not signed in (so an offer you cancel stays visible until then). Not covered: other loyalty programmes, app-only deals and prices that differ per store.
 
 ## Tests
 

@@ -39,7 +39,7 @@ const item = (store, id, over = {}) => ({
 
 // ---------- fake Tampermonkey ----------
 const browser = await chromium.launch();
-async function open(url, { items = [], settings = {}, pages = {}, ntfyStatus = 200, now = NOW, store = {}, github = {} } = {}) {
+async function open(url, { items = [], settings = {}, pages = {}, ntfyStatus = 200, now = NOW, store = {}, github = {}, timeLimits = false } = {}) {
   const context = await browser.newContext({ timezoneId: 'Europe/Amsterdam', locale: 'nl-NL', viewport: { width: 1280, height: 800 } });
   const page = await context.newPage();
   const t = { page, reqs: [], pushes: [], puts: [], errors: [], ntfyStatus };
@@ -75,6 +75,8 @@ async function open(url, { items = [], settings = {}, pages = {}, ntfyStatus = 2
   };
   await page.clock.install({ time: new Date(now) });
   await page.goto(url);
+  // The fake clock also speeds up AbortSignal.timeout, so an answer would come "too late". Only on when a test asks for it.
+  if (!timeLimits) await page.evaluate(() => { AbortSignal.timeout = () => new AbortController().signal; });
   await page.evaluate((seed) => {
     const db = window.__db = JSON.parse(JSON.stringify(seed));
     const listeners = window.__listeners = {};
@@ -495,6 +497,22 @@ test('an activated Bonus Box offer is a deal whatever the choice, read from the 
   assert.deepEqual(t.errors, []);
   await t.close();
 });
+test('an activated Bonus Box offer stays until its end date when a later check is not signed in; other offers do not', async () => {
+  const old = { price: 2.97, originalPrice: 3.49, lastCheckedAt: ago(48 * HOUR), watchFor: '1+1' }, validity = '2026-12-21 t/m 2026-12-24';
+  const t = await open('https://feedly.com/i', { pages: { ...FEEDLY, [URLS.ah('wi1')]: ahPage({ id: 'wi1', price: 3.49 }), [URLS.ah('wi2')]: ahPage({ id: 'wi2', price: 3.49 }), [URLS.ah('wi3')]: ahPage({ id: 'wi3', price: 3.49 }) }, items: [
+    item('ah', 'wi1', { ...old, promo: { label: 'Bonus Box 15% korting', validity } }), item('ah', 'wi2', { ...old, promo: { label: '15% korting', validity } }),
+    item('ah', 'wi3', { ...old, promo: { label: 'Bonus Box 15% korting', validity: null } })] });
+  await t.pass(5 * MIN, 5000);
+  let l = await t.list();
+  assert.ok(l['ah:wi1'].lastCheckedAt > ago(HOUR));
+  assert.deepEqual([l['ah:wi1'].price, l['ah:wi1'].originalPrice, l['ah:wi1'].promo], [2.97, 3.49, { label: 'Bonus Box 15% korting', validity }]);
+  for (const k of ['ah:wi2', 'ah:wi3']) assert.deepEqual([l[k].price, l[k].promo], [3.49, null]); // wi3: no end date known, so not kept
+  await t.pass(13 * HOUR, MIN);
+  l = await t.list();
+  assert.deepEqual([l['ah:wi1'].price, l['ah:wi1'].promo], [3.49, null]);
+  assert.deepEqual(t.errors, []);
+  await t.close();
+});
 test('deals.json is not saved again while nothing changes, and is after a deal ends', async () => {
   const github = {};
   const t = await open('https://www.ah.nl/', { pages: AHHOME, now: '2026-12-27T23:00:00+01:00', settings: { autoCheck: false }, store: GH, github,
@@ -504,6 +522,77 @@ test('deals.json is not saved again while nothing changes, and is after a deal e
   await t.pass(40 * MIN, MIN);
   assert.equal(dealPuts(t), 2);
   assert.deepEqual(JSON.parse(github['deals.json']).deals, []);
+  await t.close();
+});
+const EXTRAS_API = 'https://www.jumbo.com/api/graphql', JUMBO_OFFERS = 'https://www.jumbo.com/aanbiedingen/aanbiedingen-voor-jou';
+const extra = (title, over = {}) => ({ id: title, title, description: 'Per stuk', percentageDiscount: 50, eurosDiscount: 0, extraMoneyAmount: 0, minimumSpent: 1,
+  startDate: '2026-12-22T23:00:00.000Z', expirationDate: '2026-12-29T22:59:59.000Z', personalizedStartDate: null, personalizedEndDate: null, packingState: 'UNPACKED', ...over });
+test('personal Jumbo offers go to deals.json, and stay there when Jumbo no longer sees you as signed in', async () => {
+  const github = {}, signedOut = JSON.stringify({ errors: [{ message: '401 UNAUTHORIZED' }], data: null });
+  let answer = JSON.stringify({ data: { customerPromotions: {
+    currentWeek: [extra('Paprika'), extra('Bollen', { description: 'Alle soorten <b>van 12 stuks</b>', minimumSpent: 2, personalizedEndDate: '2026-12-27' }),
+      extra('Peren', { percentageDiscount: 0, extraMoneyAmount: 1.69 }), extra('Sla', { percentageDiscount: null, eurosDiscount: 1, minimumSpent: 3 }), extra('Geheim', { packingState: 'PACKED' })],
+    nextWeek: [extra('Kaas', { percentageDiscount: 25, startDate: '2026-12-30', expirationDate: '2027-01-05' })] } } });
+  const t = await open(JUMBO_OFFERS, { pages: { [JUMBO_OFFERS]: BLANK, [EXTRAS_API]: () => answer }, settings: { autoCheck: false }, store: GH, github });
+  await t.pass(30000);
+  const week = { start: '2026-12-23', end: '2026-12-29' };
+  const { readAt, ...found } = JSON.parse(github['deals.json']).extras;
+  assert.ok(readAt >= ago(0));
+  assert.deepEqual(found, { deals: [{ name: 'Bollen', info: 'Alle soorten van 12 stuks', promo: '1+1 gratis', start: '2026-12-23', end: '2026-12-27' }, { name: 'Paprika', info: 'Per stuk', promo: '50% korting', ...week },
+    { name: 'Peren', info: 'Per stuk', promo: 'voor 1,69', ...week }, { name: 'Sla', info: 'Per stuk', promo: '€1,00 korting bij 3 stuks', ...week }],
+    upcoming: [{ name: 'Kaas', info: 'Per stuk', promo: '25% korting', start: '2026-12-30', end: '2027-01-05' }], packed: 1 });
+  assert.doesNotMatch(github['deals.json'], /Geheim/);
+  answer = signedOut;
+  await t.pass(20 * MIN, MIN);
+  assert.ok((await t.db('extras.v1')).error);
+  assert.deepEqual((await t.db('extras.v1')).deals, found.deals);
+  assert.equal(dealPuts(t), 1);
+  answer = JSON.stringify({ data: { customerPromotions: { currentWeek: [], nextWeek: null } } });
+  await t.pass(10 * MIN, MIN);
+  assert.deepEqual(JSON.parse(github['deals.json']).extras.deals, []);
+  assert.deepEqual(t.errors, []);
+  await t.close();
+});
+test('personal Jumbo offers are asked once an hour on other Jumbo pages, and not on other sites or without a GitHub link', async () => {
+  const pages = { ...FEEDLY, 'https://www.jumbo.com/': BLANK, [EXTRAS_API]: JSON.stringify({ data: { customerPromotions: { currentWeek: [extra('Paprika')], nextWeek: [] } } }) };
+  const asked = async (url, store) => {
+    const t = await open(url, { pages, settings: { autoCheck: false }, store });
+    await t.pass(50 * MIN, MIN);
+    const n = t.reqs.filter((u) => u === EXTRAS_API).length;
+    assert.deepEqual(t.errors, []);
+    await t.close();
+    return n;
+  };
+  assert.deepEqual([await asked('https://www.jumbo.com/', GH), await asked('https://feedly.com/i', GH), await asked('https://www.jumbo.com/', {})], [1, 0, 0]);
+});
+test('a shop that never answers does not hold up deals.json', async () => {
+  const github = {};
+  const t = await open(JUMBO_OFFERS, { pages: { [JUMBO_OFFERS]: BLANK, [EXTRAS_API]: NO_ANSWER }, settings: { autoCheck: false }, store: GH, github, timeLimits: true, items: [item('ah', 'wi1', { promo: { label: '1+1 gratis', validity: null } })] });
+  await t.pass(3 * MIN);
+  assert.equal(JSON.parse(github['deals.json']).deals.length, 1);
+  assert.ok((await t.db('extras.v1')).error);
+  await t.close();
+});
+test('HEMA points go to deals.json, and stay there when you are signed out', async () => {
+  const github = {}, home = 'https://www.hema.nl/pas/vouchers', account = 'https://www.hema.nl/mijn-hema/account';
+  const page = (n) => `<!doctype html><body><p>25 punten</p><span>je hebt <span><b>${n}</b> punten</span> gespaard</span><script>"je hebt 9 punten gespaard"</script></body>`;
+  let answer = page('1.044');
+  const t = await open(home, { pages: { [home]: BLANK, [account]: () => answer }, settings: { autoCheck: false }, store: GH, github });
+  await t.pass(30000);
+  const saved = JSON.parse(github['deals.json']).hema;
+  assert.equal(saved.points, 1044);
+  assert.ok(saved.readAt >= ago(0));
+  for (const gone of [NO_CONNECTION, BLANK]) {
+    answer = gone;
+    await t.pass(10 * MIN, MIN);
+    assert.ok((await t.db('points.v1')).error);
+    assert.equal((await t.db('points.v1')).points, 1044);
+  }
+  assert.equal(dealPuts(t), 1);
+  answer = page(0);
+  await t.pass(10 * MIN, MIN);
+  assert.equal(JSON.parse(github['deals.json']).hema.points, 0);
+  assert.deepEqual(t.errors, []);
   await t.close();
 });
 test('without a GitHub link no deals.json is sent', async () => {

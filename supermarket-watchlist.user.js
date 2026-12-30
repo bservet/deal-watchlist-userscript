@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Supermarket Deal Watchlist (AH, Jumbo, Dirk, PLUS, HEMA)
 // @namespace    deals.watchlist
-// @version      0.14.0
+// @version      0.16.0
 // @updateURL    https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @downloadURL  https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @description  Add products from ah.nl, jumbo.com, dirk.nl, plus.nl and hema.nl to one watchlist. Checks your watchlist in the background while you browse and pushes deals to your phone (ntfy).
@@ -49,6 +49,8 @@
  *   }
  *   "settings.v1" = { autoCheck, autoCheckHours, notify, lastAutoCheck, ntfyTopic, defaultWatch,
  *                     weekly, weeklySent (Monday of the week), shopAlerts: { "<store>": last warning } }
+ *   "extras.v1"   = { triedAt, readAt, error, deals, upcoming, packed }  (your personal Jumbo offers, for deals.json)
+ *   "points.v1"   = { triedAt, readAt, error, points }  (your HEMA points, for deals.json)
  *   "github.v1"   = { repo, token, path, lastJson, lastSyncAt, lastError }  (optional sync of watchlist.json, history.json and deals.json)
  *
  * Selectors were checked on the live sites on 12 Dec 2026. Supermarket sites
@@ -62,6 +64,8 @@
   const LOCK_KEY = 'checkLock';
   const ALERT_LOCK_KEY = 'alertLock';
   const GH_KEY = 'github.v1';
+  const EXTRAS_KEY = 'extras.v1';
+  const POINTS_KEY = 'points.v1';
   const GH_DEFAULT = { repo: 'bservet/deal-checker', path: 'watchlist.json', token: '', lastJson: null, lastSyncAt: null, lastError: null };
   const HISTORY_MAX = 200;
   const DEFAULT_SETTINGS = { autoCheck: true, autoCheckHours: 6, notify: true, lastAutoCheck: null, ntfyTopic: '', defaultWatch: '1+1', weekly: true };
@@ -189,11 +193,13 @@
     target: { label: 'alleen doelprijs', min: null },
   };
 
+  const isBonusBox = (promo) => /^bonus box\b/i.test(promo?.label || '');
+
   // Is this product a deal for this person? item: { price, originalPrice, promo: {label}, targetPrice, watchFor }
   function dealReason(item) {
     if (item.targetPrice != null && item.price != null && itemPrice(item) <= item.targetPrice) return 'doelprijs';
     // AH only shows a Bonus Box offer after you activated it, so you want it whatever the discount is.
-    if (/^bonus box\b/i.test(item.promo?.label || '')) return 'Bonus Box';
+    if (isBonusBox(item.promo)) return 'Bonus Box';
     const w = WATCH_OPTIONS[item.watchFor || 'any'] || WATCH_OPTIONS.any;
     if (!item.promo || w.min == null) return null;
     if (w.min === 0) return 'aanbieding';
@@ -594,6 +600,11 @@
       item.upcoming = { label: p.promoLabel, validity: p.promoValidity, price: p.price };
       Object.assign(p, { price: p.originalPrice ?? p.price, originalPrice: null, promoLabel: null, promoValidity: null });
     } else item.upcoming = null;
+    // AH shows an activated Bonus Box offer only while you are signed in. A check from another site (or another browser
+    // container) may not be, so seeing no offer doesn't mean it is gone: keep it until its end date.
+    if (!p.promoLabel && isBonusBox(item.promo) && promoDates(item.promo.validity).end >= day) {
+      Object.assign(p, { price: item.price, originalPrice: item.originalPrice, promoLabel: item.promo.label, promoValidity: item.promo.validity });
+    }
     item.price = p.price;
     item.originalPrice = p.originalPrice ?? null;
     item.promo = p.promoLabel ? { label: p.promoLabel, validity: p.promoValidity || null } : null;
@@ -1147,7 +1158,7 @@
   function scheduleSync() {
     if (!loadGh().token) return;
     clearTimeout(syncTimer);
-    syncTimer = setTimeout(() => syncNow(false).then(syncDeals), 4000);
+    syncTimer = setTimeout(() => syncNow(false).then(readExtras).then(readPoints).then(syncDeals), 4000);
   }
 
   const fromBase64 = (b64) => new TextDecoder().decode(Uint8Array.from(atob(String(b64).replace(/\s/g, '')), (c) => c.charCodeAt(0)));
@@ -1264,7 +1275,75 @@
     } finally { syncingHistory = false; }
   }
 
-  // deals.json: the current and announced AH deals, for the Shop Cards app on the phone. The app only reads this file, so
+  // A second call while the first is still busy waits for that one, so deals.json is never sent just before the answer arrives.
+  const shared = (fn) => { let busy = null; return () => (busy ??= fn().finally(() => { busy = null; })); };
+  // Personal pages are read every few minutes while you are on the page itself, and otherwise at most once an hour.
+  const readBefore = (old, onPage) => !!old.triedAt && Date.now() - new Date(old.triedAt).getTime() < (onPage ? 1 : old.error ? 15 : 60) * 60 * 1000;
+
+  // Jumbo's personal offers ("Extra's aanbiedingen"), for the Shop Cards app. Jumbo only gives them while you are signed
+  // in, so they are read in a jumbo.com tab, with the read-only query Jumbo's own page uses. Never unpacks offers for you.
+  const EXTRAS_QUERY = `query CustomerPromotions { customerPromotions { ${['currentWeek', 'nextWeek'].map((w) => `${w} {
+    id title description percentageDiscount eurosDiscount extraMoneyAmount minimumSpent
+    startDate expirationDate personalizedStartDate personalizedEndDate packingState }`).join(' ')} } }`;
+
+  // The same text as on Jumbo's page.
+  function extrasLabel(p) {
+    const n = p.minimumSpent > 1 ? p.minimumSpent : 1, pct = p.percentageDiscount, amount = (v) => Number(v).toFixed(2).replace('.', ',');
+    const bij = n > 1 ? ` bij ${n} stuks` : '';
+    if (pct > 0) {
+      const fixed = { '25-2': '2e halve prijs', '50-2': '1+1 gratis', '33-3': '2+1 gratis', '25-4': '3+1 gratis', '50-4': '2+2 gratis', '40-5': '3+2 gratis', '30-10': '7+3 gratis' };
+      return fixed[`${pct}-${n}`] || (pct >= 100 && n === 1 ? 'gratis' : `${pct}% korting${bij}`);
+    }
+    if (p.extraMoneyAmount > 0) return `${n > 1 ? `${n} ` : ''}voor ${amount(p.extraMoneyAmount)}`;
+    if (p.eurosDiscount > 0) return `€${amount(p.eurosDiscount)} korting${bij}`;
+    return null;
+  }
+
+  // Your HEMA points: "je hebt 44 punten gespaard" on your account page. Signed out, HEMA sends you to its login site instead.
+  const readPoints = shared(async () => {
+    if (STORE !== 'hema' || !loadGh().token) return;
+    const old = GM_getValue(POINTS_KEY, null) || {};
+    if (readBefore(old, /^\/(mijn-hema|pas)\b/.test(location.pathname))) return;
+    try {
+      const r = await fetch('/mijn-hema/account', { credentials: 'include', signal: AbortSignal.timeout(20000) });
+      const m = r.ok && textOf(new DOMParser().parseFromString(await r.text(), 'text/html').body).match(/je hebt\s+(\d[\d.]*)\s+punt(?:en)?\s+gespaard/i);
+      if (!m) throw new Error('geen punten gevonden op je HEMA-account');
+      GM_setValue(POINTS_KEY, { triedAt: nowIso(), readAt: nowIso(), error: null, points: +m[1].replace(/\./g, '') });
+    } catch (e) {
+      GM_setValue(POINTS_KEY, { ...old, triedAt: nowIso(), error: e.message || String(e) }); // signed out: keep what was read before
+    }
+  });
+
+  const readExtras = shared(async () => {
+    if (STORE !== 'jumbo' || !loadGh().token) return;
+    const old = GM_getValue(EXTRAS_KEY, null) || {};
+    const onPage = /^\/(aanbiedingen\/aanbiedingen-voor-jou|extras)\b/.test(location.pathname); // you may just have unpacked them
+    if (readBefore(old, onPage)) return;
+    try {
+      const r = await fetch('/api/graphql', {
+        method: 'POST', credentials: 'include', signal: AbortSignal.timeout(20000),
+        headers: { 'content-type': 'application/json', 'apollographql-client-name': 'deal-watchlist', 'apollographql-client-version': '1' },
+        body: JSON.stringify({ operationName: 'CustomerPromotions', variables: {}, query: EXTRAS_QUERY }),
+      });
+      const found = (await r.json())?.data?.customerPromotions;
+      if (!Array.isArray(found?.currentWeek)) throw new Error('niet ingelogd bij Jumbo, of Jumbo gaf geen antwoord');
+      const day = (iso) => { const d = new Date(iso ?? NaN); return isNaN(d) ? null : today(d); };
+      const plain = (html) => textOf(new DOMParser().parseFromString(String(html || ''), 'text/html').body) || null;
+      const isPacked = (p) => p.packingState === 'PACKED';
+      const rows = (list) => (list || []).filter((p) => p?.title && !isPacked(p)).map((p) => ({
+        name: plain(p.title), info: plain(p.description), promo: extrasLabel(p),
+        start: day(p.personalizedStartDate ?? p.startDate), end: day(p.personalizedEndDate ?? p.expirationDate),
+      })).sort((a, b) => a.name.localeCompare(b.name));
+      GM_setValue(EXTRAS_KEY, {
+        triedAt: nowIso(), readAt: nowIso(), error: null,
+        deals: rows(found.currentWeek), upcoming: rows(found.nextWeek), packed: found.currentWeek.filter(isPacked).length,
+      });
+    } catch (e) {
+      GM_setValue(EXTRAS_KEY, { ...old, triedAt: nowIso(), error: e.message || String(e) }); // signed out: keep what was read before
+    }
+  });
+
+  // deals.json: the current and announced AH deals, your personal Jumbo offers and your HEMA points, for the Shop Cards app on the phone. The app only reads this file, so
   // the rules for what counts as a deal stay here.
   function dealsForPhone() {
     const items = Object.values(loadList().items).filter((it) => it.store === 'ah' && it.name).sort((a, b) => a.key.localeCompare(b.key));
@@ -1287,18 +1366,24 @@
   }
 
   // Saved when the deals change, and otherwise at most every 6 hours to pass on when AH was last read.
+  // `extras` and `hema` are only there once Jumbo's personal offers and your HEMA points have been read.
   let syncingDeals = false;
   async function syncDeals() {
     const g = loadGh();
     const since = (iso) => (iso ? Date.now() - new Date(iso).getTime() : Infinity);
     if (!g.token || syncingDeals || since(g.lastDealsTry) < (g.lastDealsError ? 15 : 2) * 60 * 1000) return;
     const { readAt, ...content } = dealsForPhone();
-    const deals = JSON.stringify(content);
-    if (deals === g.lastDeals && (readAt === g.lastDealsReadAt || since(g.lastDealsAt) < 6 * 3600 * 1000)) return;
+    const x = GM_getValue(EXTRAS_KEY, null);
+    const extras = x?.readAt ? { deals: x.deals, upcoming: x.upcoming, packed: x.packed } : null;
+    const p = GM_getValue(POINTS_KEY, null);
+    const hema = p?.readAt ? { points: p.points } : null;
+    const deals = JSON.stringify({ ...content, ...(extras && { extras }), ...(hema && { hema }) });
+    const readTimes = [readAt, extras && x.readAt, hema && p.readAt].filter(Boolean).join(' ') || null;
+    if (deals === g.lastDeals && (readTimes === g.lastDealsReadAt || since(g.lastDealsAt) < 6 * 3600 * 1000)) return;
     syncingDeals = true;
     saveGh(Object.assign(loadGh(), { lastDealsTry: nowIso() }));
     const url = `https://api.github.com/repos/${g.repo}/contents/deals.json`;
-    const text = JSON.stringify({ version: 1, store: 'ah', readAt, ...content }, null, 1) + '\n';
+    const text = JSON.stringify({ version: 1, store: 'ah', readAt, ...content, ...(extras && { extras: { readAt: x.readAt, ...extras } }), ...(hema && { hema: { readAt: p.readAt, ...hema } }) }, null, 1) + '\n';
     try {
       for (let attempt = 0; ; attempt++) {
         const cur = await ghApi('GET', url, g.token);
@@ -1309,7 +1394,7 @@
         if (attempt >= 2 || (res.status !== 409 && res.status !== 422)) throw new Error(`GitHub ${res.status}`);
         await sleep(2000 * (attempt + 1));
       }
-      saveGh(Object.assign(loadGh(), { lastDeals: deals, lastDealsReadAt: readAt, lastDealsAt: nowIso(), lastDealsError: null }));
+      saveGh(Object.assign(loadGh(), { lastDeals: deals, lastDealsReadAt: readTimes, lastDealsAt: nowIso(), lastDealsError: null }));
     } catch (e) {
       saveGh(Object.assign(loadGh(), { lastDealsError: e.message || String(e) }));
     } finally { syncingDeals = false; }
@@ -1632,7 +1717,7 @@
     const list = loadList();
     if (applyPromoDates(list)) { saveList(list); refreshButtons(); }
     notifyDeals().then(sendReports); // new deals, and pushes that failed earlier
-    syncHistory().then(syncDeals);
+    syncHistory().then(readExtras).then(readPoints).then(syncDeals);
     if (loadSettings().autoCheck && dueKeys().length) checkAll({ silent: true, all: false });
   }
   setInterval(tick, 5 * 60 * 1000);
