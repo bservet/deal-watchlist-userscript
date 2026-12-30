@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Supermarket Deal Watchlist (AH, Jumbo, Dirk, PLUS, HEMA)
 // @namespace    deals.watchlist
-// @version      0.12.1
+// @version      0.13.0
 // @updateURL    https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @downloadURL  https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @description  Add products from ah.nl, jumbo.com, dirk.nl, plus.nl and hema.nl to one watchlist. Checks your watchlist in the background while you browse and pushes deals to your phone (ntfy).
@@ -49,7 +49,7 @@
  *   }
  *   "settings.v1" = { autoCheck, autoCheckHours, notify, lastAutoCheck, ntfyTopic, defaultWatch,
  *                     weekly, weeklySent (Monday of the week), shopAlerts: { "<store>": last warning } }
- *   "github.v1"   = { repo, token, path, lastJson, lastSyncAt, lastError }  (optional sync of watchlist.json and history.json)
+ *   "github.v1"   = { repo, token, path, lastJson, lastSyncAt, lastError }  (optional sync of watchlist.json, history.json and deals.json)
  *
  * Selectors were checked on the live sites on 12 Dec 2026. Supermarket sites
  * change often; every site-specific selector lives in ADAPTERS below.
@@ -1117,6 +1117,7 @@
     const g = loadGh();
     if (!g.token) return 'GitHub-sync: niet gekoppeld (⚙ → GitHub koppelen)';
     if (!g.lastError && g.lastHistoryError) return `GitHub-sync: <span style="color:#b00020">prijsgeschiedenis: ${esc(g.lastHistoryError)}</span>`;
+    if (!g.lastError && g.lastDealsError) return `GitHub-sync: <span style="color:#b00020">deals voor telefoon: ${esc(g.lastDealsError)}</span>`;
     if (g.lastError) return `GitHub-sync: <span style="color:#b00020">${esc(g.lastError)}</span>`;
     return `GitHub-sync: ${esc(g.repo)} · laatst ${g.lastSyncAt ? showTime(g.lastSyncAt) : 'nog niet'}`;
   }
@@ -1144,7 +1145,7 @@
   function scheduleSync() {
     if (!loadGh().token) return;
     clearTimeout(syncTimer);
-    syncTimer = setTimeout(() => syncNow(false), 4000);
+    syncTimer = setTimeout(() => syncNow(false).then(syncDeals), 4000);
   }
 
   const fromBase64 = (b64) => new TextDecoder().decode(Uint8Array.from(atob(String(b64).replace(/\s/g, '')), (c) => c.charCodeAt(0)));
@@ -1261,14 +1262,66 @@
     } finally { syncingHistory = false; }
   }
 
+  // deals.json: the current and announced AH deals, for the Shop Cards app on the phone. The app only reads this file, so
+  // the rules for what counts as a deal stay here.
+  function dealsForPhone() {
+    const items = Object.values(loadList().items).filter((it) => it.store === 'ah' && it.name).sort((a, b) => a.key.localeCompare(b.key));
+    const cents = (v) => (v == null ? null : Math.round(v * 100) / 100);
+    const row = (it, promo, price, originalPrice) => ({
+      name: it.name, promo: promo?.label ?? null, price: cents(price),
+      itemPrice: cents(promo ? pricePerItem(promo.label, price, originalPrice) : price), ...promoDates(promo?.validity),
+    });
+    // "Read" = when at least half of the AH products had been read, so one product seen in passing doesn't make the list look fresh.
+    const seen = items.map((it) => it.lastSeenAt || '').sort().reverse();
+    return {
+      readAt: seen[Math.ceil(seen.length / 2) - 1] || null,
+      deals: items.filter(isDeal).map((it) => row(it, it.promo, it.price, it.originalPrice)),
+      upcoming: items.filter((it) => it.upcoming).map((it) => {
+        const u = it.upcoming, price = u.price ?? it.price;
+        const originalPrice = price != null && it.price != null && price < it.price ? it.price : null;
+        return { ...row(it, u, price, originalPrice), wanted: !!dealReason({ ...it, price, originalPrice, promo: { label: u.label } }) };
+      }),
+    };
+  }
+
+  // Saved when the deals change, and otherwise at most every 6 hours to pass on when AH was last read.
+  let syncingDeals = false;
+  async function syncDeals() {
+    const g = loadGh();
+    const since = (iso) => (iso ? Date.now() - new Date(iso).getTime() : Infinity);
+    if (!g.token || syncingDeals || since(g.lastDealsTry) < (g.lastDealsError ? 15 : 2) * 60 * 1000) return;
+    const { readAt, ...content } = dealsForPhone();
+    const deals = JSON.stringify(content);
+    if (deals === g.lastDeals && (readAt === g.lastDealsReadAt || since(g.lastDealsAt) < 6 * 3600 * 1000)) return;
+    syncingDeals = true;
+    saveGh(Object.assign(loadGh(), { lastDealsTry: nowIso() }));
+    const url = `https://api.github.com/repos/${g.repo}/contents/deals.json`;
+    const text = JSON.stringify({ version: 1, store: 'ah', readAt, ...content }, null, 1) + '\n';
+    try {
+      for (let attempt = 0; ; attempt++) {
+        const cur = await ghApi('GET', url, g.token);
+        if (cur.status !== 200 && cur.status !== 404) throw new Error(`GitHub ${cur.status}`);
+        const res = await ghApi('PUT', url, g.token, { message: 'Update deals from userscript', content: toBase64(text), ...(cur.status === 200 ? { sha: cur.json.sha } : {}) });
+        if (res.status === 200 || res.status === 201) break;
+        // 409/422 = another file was saved at the same moment
+        if (attempt >= 2 || (res.status !== 409 && res.status !== 422)) throw new Error(`GitHub ${res.status}`);
+        await sleep(2000 * (attempt + 1));
+      }
+      saveGh(Object.assign(loadGh(), { lastDeals: deals, lastDealsReadAt: readAt, lastDealsAt: nowIso(), lastDealsError: null }));
+    } catch (e) {
+      saveGh(Object.assign(loadGh(), { lastDealsError: e.message || String(e) }));
+    } finally { syncingDeals = false; }
+  }
+
   function connectGithub() {
     const g = loadGh();
     const repo = prompt('GitHub-repository (eigenaar/naam):', g.repo);
     if (repo == null) return;
     const token = prompt('Plak je fine-grained GitHub-token (alleen "Contents: Read and write" op deze repository).\nLaat leeg om de koppeling te verwijderen.', '');
     if (token == null) return;
-    saveGh(Object.assign(g, { repo: repo.trim() || GH_DEFAULT.repo, token: token.trim(), lastJson: null, lastError: null, lastHistoryAt: null, lastHistoryTry: null, lastHistoryError: null }));
-    if (token.trim()) { toast('GitHub gekoppeld, watchlist wordt gestuurd…'); syncNow(true).then(syncHistory); } else toast('GitHub-koppeling verwijderd');
+    saveGh(Object.assign(g, { repo: repo.trim() || GH_DEFAULT.repo, token: token.trim(), lastJson: null, lastError: null, lastHistoryAt: null, lastHistoryTry: null, lastHistoryError: null,
+      lastDeals: null, lastDealsAt: null, lastDealsTry: null, lastDealsError: null }));
+    if (token.trim()) { toast('GitHub gekoppeld, watchlist wordt gestuurd…'); syncNow(true).then(syncHistory).then(syncDeals); } else toast('GitHub-koppeling verwijderd');
   }
 
   // ---------- price checks + alerts ----------
@@ -1577,7 +1630,7 @@
     const list = loadList();
     if (applyPromoDates(list)) { saveList(list); refreshButtons(); }
     notifyDeals().then(sendReports); // new deals, and pushes that failed earlier
-    syncHistory();
+    syncHistory().then(syncDeals);
     if (loadSettings().autoCheck && dueKeys().length) checkAll({ silent: true, all: false });
   }
   setInterval(tick, 5 * 60 * 1000);
