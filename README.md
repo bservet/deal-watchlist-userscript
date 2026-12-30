@@ -32,7 +32,7 @@ Tampermonkey checks this repository for a newer version by itself (about once a 
 
 ## Connect to GitHub (backup)
 
-The userscript can keep a backup in your `deal-checker` repository: `watchlist.json` (products and choices) and `history.json` (price history, once a day). After a reinstall, connecting again brings both back.
+The userscript can keep a backup in your `deal-checker` repository: `watchlist.json` (products and choices) and `history.json` (price history, once a day). It also saves `deals.json`: the current and announced deals of the first shop, for the Shop Cards phone app. That file is saved when those deals change, and otherwise at most every 6 hours. After a reinstall, connecting again brings both back.
 
 1. Create a token at [github.com/settings/personal-access-tokens/new](https://github.com/settings/personal-access-tokens/new):
    - **Token name:** deal-watchlist. **Expiration:** 1 year, or whatever you prefer.
@@ -58,7 +58,7 @@ The token is stored only in Tampermonkey on this computer, and it can do nothing
 
 ## Data
 
-Everything is stored in Tampermonkey's own storage for this script and shared across all five sites. Nothing is sent anywhere except normal page requests to the shops and, once connected, the list of products, watch settings and price history to your own GitHub repository, and the alerts to ntfy. The GitHub copy has the full change history of your list.
+Everything is stored in Tampermonkey's own storage for this script and shared across all five sites. Nothing is sent anywhere except normal page requests to the shops and, once connected, the list of products, watch settings, price history and current deals to your own GitHub repository, and the alerts to ntfy. The GitHub copy has the full change history of your list.
 
 ```
 { version: 1, items: { "<store>:<productId>": {

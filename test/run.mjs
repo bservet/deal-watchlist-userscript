@@ -468,6 +468,40 @@ test('a removed product can be put back with its history', async () => {
   await t.close();
 });
 
+// ---------- deals.json for the phone app ----------
+const GH = { 'github.v1': { repo: 'me/deal-checker', path: 'watchlist.json', token: 't', lastHistoryAt: ago(HOUR), lastPullAt: ago(MIN) } };
+const dealPuts = (t) => t.puts.filter((u) => u.endsWith('/deals.json')).length;
+test('deals.json holds only AH deals that match your choice, and announced ones', async () => {
+  const github = {}, promo = { label: '1+1 gratis', validity: '2026-12-21 t/m 2026-12-27' };
+  const t = await open('https://www.ah.nl/', { pages: AHHOME, settings: { autoCheck: false }, store: GH, github, items: [
+    item('ah', 'wi1', { promo }), item('ah', 'wi2', { promo: { ...promo, label: '2e halve prijs' }, watchFor: '1+1' }), item('ah', 'wi3'), item('jumbo', '1PAK', { promo }),
+    item('ah', 'wi4', { upcoming: { label: '2+1 gratis', validity: '2026-12-28 t/m 2027-01-03', price: 3 }, watchFor: '1+1' })] });
+  await t.pass(30000);
+  assert.deepEqual(JSON.parse(github['deals.json']), { version: 1, store: 'ah', readAt: ago(HOUR),
+    deals: [{ name: 'Product wi1', promo: '1+1 gratis', price: 4, itemPrice: 2, start: '2026-12-21', end: '2026-12-27' }],
+    upcoming: [{ name: 'Product wi4', promo: '2+1 gratis', price: 3, itemPrice: 2, start: '2026-12-28', end: '2027-01-03', wanted: false }] });
+  assert.equal(dealPuts(t), 1);
+  assert.deepEqual(t.errors, []);
+  await t.close();
+});
+test('deals.json is not saved again while nothing changes, and is after a deal ends', async () => {
+  const github = {};
+  const t = await open('https://www.ah.nl/', { pages: AHHOME, now: '2026-12-27T23:00:00+01:00', settings: { autoCheck: false }, store: GH, github,
+    items: [item('ah', 'wi1', { promo: { label: '1+1 gratis', validity: '2026-12-21 t/m 2026-12-27' } })] });
+  await t.pass(40 * MIN, MIN);
+  assert.equal(dealPuts(t), 1);
+  await t.pass(40 * MIN, MIN);
+  assert.equal(dealPuts(t), 2);
+  assert.deepEqual(JSON.parse(github['deals.json']).deals, []);
+  await t.close();
+});
+test('without a GitHub link no deals.json is sent', async () => {
+  const t = await open('https://www.ah.nl/', { pages: AHHOME, settings: { autoCheck: false }, items: [item('ah', 'wi1', { promo: { label: '1+1 gratis', validity: null } })] });
+  await t.pass(30000);
+  assert.equal(t.puts.length, 0);
+  await t.close();
+});
+
 let failed = 0;
 const only = process.env.ONLY;
 const [part, parts] = (process.env.PART || '1/1').split('/').map(Number); // PART=2/4 runs the second quarter
