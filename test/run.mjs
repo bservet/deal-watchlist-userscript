@@ -522,6 +522,47 @@ test('deals.json is not saved again while nothing changes, and is after a deal e
   assert.deepEqual(JSON.parse(github['deals.json']).deals, []);
   await t.close();
 });
+const EXTRAS_API = 'https://www.jumbo.com/api/graphql', JUMBO_OFFERS = 'https://www.jumbo.com/aanbiedingen/aanbiedingen-voor-jou';
+const extra = (title, over = {}) => ({ id: title, title, description: 'Per stuk', percentageDiscount: 50, eurosDiscount: 0, extraMoneyAmount: 0, minimumSpent: 1,
+  startDate: '2026-12-22T23:00:00.000Z', expirationDate: '2026-12-29T22:59:59.000Z', personalizedStartDate: null, personalizedEndDate: null, packingState: 'UNPACKED', ...over });
+test('personal Jumbo offers go to deals.json, and stay there when Jumbo no longer sees you as signed in', async () => {
+  const github = {}, signedOut = JSON.stringify({ errors: [{ message: '401 UNAUTHORIZED' }], data: null });
+  let answer = JSON.stringify({ data: { customerPromotions: {
+    currentWeek: [extra('Paprika'), extra('Bollen', { description: 'Alle soorten <b>van 12 stuks</b>', minimumSpent: 2, personalizedEndDate: '2026-12-27' }),
+      extra('Peren', { percentageDiscount: 0, extraMoneyAmount: 1.69 }), extra('Sla', { percentageDiscount: null, eurosDiscount: 1, minimumSpent: 3 }), extra('Geheim', { packingState: 'PACKED' })],
+    nextWeek: [extra('Kaas', { percentageDiscount: 25, startDate: '2026-12-30', expirationDate: '2027-01-05' })] } } });
+  const t = await open(JUMBO_OFFERS, { pages: { [JUMBO_OFFERS]: BLANK, [EXTRAS_API]: () => answer }, settings: { autoCheck: false }, store: GH, github });
+  await t.pass(30000);
+  const week = { start: '2026-12-23', end: '2026-12-29' };
+  const { readAt, ...found } = JSON.parse(github['deals.json']).extras;
+  assert.ok(readAt >= ago(0));
+  assert.deepEqual(found, { deals: [{ name: 'Bollen', info: 'Alle soorten van 12 stuks', promo: '1+1 gratis', start: '2026-12-23', end: '2026-12-27' }, { name: 'Paprika', info: 'Per stuk', promo: '50% korting', ...week },
+    { name: 'Peren', info: 'Per stuk', promo: 'voor 1,69', ...week }, { name: 'Sla', info: 'Per stuk', promo: '€1,00 korting bij 3 stuks', ...week }],
+    upcoming: [{ name: 'Kaas', info: 'Per stuk', promo: '25% korting', start: '2026-12-30', end: '2027-01-05' }], packed: 1 });
+  assert.doesNotMatch(github['deals.json'], /Geheim/);
+  answer = signedOut;
+  await t.pass(20 * MIN, MIN);
+  assert.ok((await t.db('extras.v1')).error);
+  assert.deepEqual((await t.db('extras.v1')).deals, found.deals);
+  assert.equal(dealPuts(t), 1);
+  answer = JSON.stringify({ data: { customerPromotions: { currentWeek: [], nextWeek: null } } });
+  await t.pass(10 * MIN, MIN);
+  assert.deepEqual(JSON.parse(github['deals.json']).extras.deals, []);
+  assert.deepEqual(t.errors, []);
+  await t.close();
+});
+test('personal Jumbo offers are asked once an hour on other Jumbo pages, and not on other sites or without a GitHub link', async () => {
+  const pages = { ...FEEDLY, 'https://www.jumbo.com/': BLANK, [EXTRAS_API]: JSON.stringify({ data: { customerPromotions: { currentWeek: [extra('Paprika')], nextWeek: [] } } }) };
+  const asked = async (url, store) => {
+    const t = await open(url, { pages, settings: { autoCheck: false }, store });
+    await t.pass(50 * MIN, MIN);
+    const n = t.reqs.filter((u) => u === EXTRAS_API).length;
+    assert.deepEqual(t.errors, []);
+    await t.close();
+    return n;
+  };
+  assert.deepEqual([await asked('https://www.jumbo.com/', GH), await asked('https://feedly.com/i', GH), await asked('https://www.jumbo.com/', {})], [1, 0, 0]);
+});
 test('without a GitHub link no deals.json is sent', async () => {
   const t = await open('https://www.ah.nl/', { pages: AHHOME, settings: { autoCheck: false }, items: [item('ah', 'wi1', { promo: { label: '1+1 gratis', validity: null } })] });
   await t.pass(30000);
