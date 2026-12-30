@@ -531,7 +531,7 @@ test('personal Jumbo offers go to deals.json, and stay there when Jumbo no longe
   const github = {}, signedOut = JSON.stringify({ errors: [{ message: '401 UNAUTHORIZED' }], data: null });
   let answer = JSON.stringify({ data: { customerPromotions: {
     currentWeek: [extra('Paprika'), extra('Bollen', { description: 'Alle soorten <b>van 12 stuks</b>', minimumSpent: 2, personalizedEndDate: '2026-12-27' }),
-      extra('Peren', { percentageDiscount: 0, extraMoneyAmount: 1.69 }), extra('Sla', { percentageDiscount: null, eurosDiscount: 1, minimumSpent: 3 }), extra('Geheim', { packingState: 'PACKED' })],
+      extra('Peren', { percentageDiscount: 0, extraMoneyAmount: 1.69 }), extra('Sla', { percentageDiscount: null, eurosDiscount: 1, minimumSpent: 3 }), extra('Geheim', { packingState: 'PACKED' }), extra('Melk', { percentageDiscount: 0, packingState: 'NONPACKED' })],
     nextWeek: [extra('Kaas', { percentageDiscount: 25, startDate: '2026-12-30', expirationDate: '2027-01-05' })] } } });
   const t = await open(JUMBO_OFFERS, { pages: { [JUMBO_OFFERS]: BLANK, [EXTRAS_API]: () => answer }, settings: { autoCheck: false }, store: GH, github });
   await t.pass(30000);
@@ -541,7 +541,7 @@ test('personal Jumbo offers go to deals.json, and stay there when Jumbo no longe
   assert.deepEqual(found, { deals: [{ name: 'Bollen', info: 'Alle soorten van 12 stuks', promo: '1+1 gratis', start: '2026-12-23', end: '2026-12-27' }, { name: 'Paprika', info: 'Per stuk', promo: '50% korting', ...week },
     { name: 'Peren', info: 'Per stuk', promo: 'voor 1,69', ...week }, { name: 'Sla', info: 'Per stuk', promo: '€1,00 korting bij 3 stuks', ...week }],
     upcoming: [{ name: 'Kaas', info: 'Per stuk', promo: '25% korting', start: '2026-12-30', end: '2027-01-05' }], packed: 1 });
-  assert.doesNotMatch(github['deals.json'], /Geheim/);
+  assert.doesNotMatch(github['deals.json'], /Geheim|Melk/);
   answer = signedOut;
   await t.pass(20 * MIN, MIN);
   assert.ok((await t.db('extras.v1')).error);

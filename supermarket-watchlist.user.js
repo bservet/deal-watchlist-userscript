@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Supermarket Deal Watchlist (AH, Jumbo, Dirk, PLUS, HEMA)
 // @namespace    deals.watchlist
-// @version      0.16.0
+// @version      0.16.1
 // @updateURL    https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @downloadURL  https://raw.githubusercontent.com/bservet/deal-watchlist-userscript/main/supermarket-watchlist.user.js
 // @description  Add products from ah.nl, jumbo.com, dirk.nl, plus.nl and hema.nl to one watchlist. Checks your watchlist in the background while you browse and pushes deals to your phone (ntfy).
@@ -1330,7 +1330,8 @@
       const day = (iso) => { const d = new Date(iso ?? NaN); return isNaN(d) ? null : today(d); };
       const plain = (html) => textOf(new DOMParser().parseFromString(String(html || ''), 'text/html').body) || null;
       const isPacked = (p) => p.packingState === 'PACKED';
-      const rows = (list) => (list || []).filter((p) => p?.title && !isPacked(p)).map((p) => ({
+      // Like Jumbo's page, only UNPACKED ones: the answer also has NONPACKED entries ("Kaas", "Extra punten kado") without a discount.
+      const rows = (list) => (list || []).filter((p) => p?.title && p.packingState === 'UNPACKED').map((p) => ({
         name: plain(p.title), info: plain(p.description), promo: extrasLabel(p),
         start: day(p.personalizedStartDate ?? p.startDate), end: day(p.personalizedEndDate ?? p.expirationDate),
       })).sort((a, b) => a.name.localeCompare(b.name));
